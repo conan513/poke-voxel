@@ -346,7 +346,7 @@ export function computeAtmosphereProfile(
   const wetness = isStorm ? 1.0 : isRain ? 0.82 : 0.0;
   const windStrength = isStorm ? 2.4 : isRain ? 1.65 : isSnow ? 1.25 : season === 'autumn' ? 1.35 : 1.0;
   const fireflyFactor = season !== 'winter' && !isRain && !isStorm ? clamp01(1 - daylightWeight * 1.6) : 0;
-  const exposure = lerp(0.72, 0.90, daylightWeight);
+  const exposure = lerp(0.72, 0.90, daylightWeight) * (1 - snowCover * 0.16);
 
   return {
     phase,

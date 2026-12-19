@@ -31,6 +31,7 @@ test('advanceEnvironmentState wraps days and rotates seasons cleanly', () => {
 
 test('computeAtmosphereProfile produces distinct sky, snow, autumn foliage, and night moonlight states', () => {
   const noonSummer = computeAtmosphereProfile(720, 'summer', 'clear');
+  const noonWinter = computeAtmosphereProfile(720, 'winter', 'clear');
   const nightSpring = computeAtmosphereProfile(60, 'spring', 'clear');
   const autumnClear = computeAtmosphereProfile(720, 'autumn', 'clear');
   const winterSnow = computeAtmosphereProfile(720, 'winter', 'snow');
@@ -38,6 +39,7 @@ test('computeAtmosphereProfile produces distinct sky, snow, autumn foliage, and 
 
   assert.equal(noonSummer.isNightKeyLight, false);
   assert.equal(noonSummer.starOpacity, 0);
+  assert.ok(noonWinter.exposure < noonSummer.exposure);
   assert.equal(nightSpring.isNightKeyLight, true);
   assert.ok(nightSpring.starOpacity > 0.7);
   assert.ok(nightSpring.moonOpacity > 0.7);

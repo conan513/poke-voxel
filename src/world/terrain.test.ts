@@ -11,6 +11,7 @@ import {
   isSolidBlock,
 } from './terrain';
 import type { BlockId } from '../game/types';
+import { SPECIES_LIST } from '../data/speciesRegistry';
 
 test('spawn point sits on open flat meadow with Healing Altar visible ahead', () => {
   const spawn = getSpawnPoint();
@@ -49,8 +50,13 @@ test('block overrides modify world state cleanly without mutating base generator
 });
 
 test('every biome has a valid wild Cobblemon spawn pool', () => {
+  const availableSpecies = new Set<string>();
   for (const b of ['plains', 'forest', 'beach', 'highlands', 'meadow'] as const) {
     const pool = getWildPoolForBiome(b);
     assert.ok(pool.length >= 3);
+    for (const entry of pool) availableSpecies.add(entry.slug);
   }
+  assert.equal(SPECIES_LIST.length, 905);
+  assert.equal(availableSpecies.size, SPECIES_LIST.length);
+  for (const species of SPECIES_LIST) assert.ok(availableSpecies.has(species.slug));
 });

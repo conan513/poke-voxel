@@ -1,4 +1,5 @@
 import type { BlockId } from '../game/types';
+import { SPECIES_LIST } from '../data/speciesRegistry';
 
 export const CHUNK_SIZE = 16;
 export const WORLD_HEIGHT = 48;
@@ -201,44 +202,50 @@ export function getSpawnPoint(seed = WORLD_SEED): { x: number; y: number; z: num
 }
 
 export function getWildPoolForBiome(biome: BiomeId): Array<{ slug: string; minLv: number; maxLv: number; weight: number }> {
-  switch (biome) {
-    case 'beach':
-      return [
-        { slug: 'squirtle', minLv: 4, maxLv: 8, weight: 2 },
-        { slug: 'psyduck', minLv: 4, maxLv: 9, weight: 4 },
-        { slug: 'magikarp', minLv: 3, maxLv: 7, weight: 5 },
-      ];
-    case 'highlands':
-      return [
-        { slug: 'charmander', minLv: 5, maxLv: 9, weight: 2 },
-        { slug: 'geodude', minLv: 5, maxLv: 10, weight: 5 },
-        { slug: 'growlithe', minLv: 6, maxLv: 11, weight: 3 },
-        { slug: 'gastly', minLv: 6, maxLv: 10, weight: 3 },
-        { slug: 'snorlax', minLv: 12, maxLv: 16, weight: 1 },
-      ];
-    case 'forest':
-      return [
-        { slug: 'bulbasaur', minLv: 4, maxLv: 8, weight: 2 },
-        { slug: 'caterpie', minLv: 2, maxLv: 6, weight: 5 },
-        { slug: 'oddish', minLv: 4, maxLv: 8, weight: 4 },
-        { slug: 'pikachu', minLv: 5, maxLv: 9, weight: 3 },
-        { slug: 'pidgey', minLv: 3, maxLv: 7, weight: 4 },
-      ];
-    case 'meadow':
-      return [
-        { slug: 'jigglypuff', minLv: 4, maxLv: 8, weight: 4 },
-        { slug: 'eevee', minLv: 5, maxLv: 9, weight: 3 },
-        { slug: 'pikachu', minLv: 5, maxLv: 9, weight: 4 },
-        { slug: 'oddish', minLv: 3, maxLv: 7, weight: 3 },
-      ];
-    case 'plains':
-    default:
-      return [
-        { slug: 'pidgey', minLv: 2, maxLv: 6, weight: 5 },
-        { slug: 'rattata', minLv: 2, maxLv: 6, weight: 5 },
-        { slug: 'eevee', minLv: 4, maxLv: 8, weight: 2 },
-        { slug: 'pikachu', minLv: 4, maxLv: 7, weight: 2 },
-        { slug: 'bulbasaur', minLv: 4, maxLv: 7, weight: 1 },
-      ];
-  }
+  const levelRanges: Record<BiomeId, { minLv: number; maxLv: number }> = {
+    plains: { minLv: 2, maxLv: 12 },
+    forest: { minLv: 3, maxLv: 15 },
+    beach: { minLv: 3, maxLv: 15 },
+    highlands: { minLv: 7, maxLv: 22 },
+    meadow: { minLv: 4, maxLv: 18 },
+  };
+  const fallbackBiomes: Record<string, BiomeId[]> = {
+    normal: ['plains'],
+    flying: ['plains', 'meadow'],
+    fighting: ['plains', 'highlands'],
+    steel: ['highlands'],
+    grass: ['forest', 'meadow'],
+    bug: ['forest', 'meadow'],
+    poison: ['forest', 'highlands'],
+    dark: ['forest', 'highlands'],
+    water: ['beach'],
+    ice: ['beach', 'highlands'],
+    fire: ['highlands'],
+    rock: ['highlands'],
+    ground: ['highlands', 'plains'],
+    dragon: ['highlands'],
+    fairy: ['meadow'],
+    electric: ['meadow', 'plains'],
+    psychic: ['meadow', 'plains'],
+    ghost: ['meadow', 'forest'],
+  };
+  const range = levelRanges[biome];
+
+  return SPECIES_LIST.flatMap((species) => {
+    const types = [species.primaryType, species.secondaryType].filter(
+      (type): type is string => Boolean(type),
+    );
+    const habitats = new Set(types.flatMap((type) => fallbackBiomes[type] ?? []));
+    if (habitats.size === 0) habitats.add('plains');
+    if (!habitats.has(biome)) return [];
+
+    const rare = species.catchRate <= 3 ||
+      species.labels.some((label) => /legendary|mythical|ultra_beast/i.test(label));
+    return [{
+      slug: species.slug,
+      minLv: range.minLv,
+      maxLv: range.maxLv,
+      weight: rare ? 0.08 : 1,
+    }];
+  });
 }

@@ -33,12 +33,60 @@ export interface BedrockAnimationFile {
 
 const DEG2RAD = Math.PI / 180;
 
-type MolangFn = (t: number) => number;
+export interface MolangContext {
+  velocityY?: number;
+  velocityUp?: number;
+  velocityForward?: number;
+  velocityRight?: number;
+  yawChange?: number;
+  pitchChange?: number;
+  dive?: number;
+  inputUp?: number;
+  inputForward?: number;
+  inputRight?: number;
+  variables?: Readonly<Record<string, number>>;
+}
+
+type MolangFn = (t: number, context?: MolangContext) => number;
 const compiledExprCache = new Map<string, MolangFn>();
+const molangQueryContextKeys: Record<string, keyof MolangContext> = {
+  'q.r.velocity_y': 'velocityY',
+  'q.r.velocity_up': 'velocityUp',
+  'q.r.velocity_forward': 'velocityForward',
+  'q.r.velocity_right': 'velocityRight',
+  'q.r.yaw_change': 'yawChange',
+  'q.r.pitch_change': 'pitchChange',
+  'q.r.dive': 'dive',
+  'q.r.input_up': 'inputUp',
+  'q.r.input_forward': 'inputForward',
+  'q.r.input_right': 'inputRight',
+  'query.riding_yaw_change': 'yawChange',
+};
+
+function hashMolangSource(value: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i++) {
+    hash = Math.imul(hash ^ value.charCodeAt(i), 16777619);
+  }
+  return hash >>> 0;
+}
+
+function sampleMolangNoise(seed: number, time: number): number {
+  const scaledTime = time * 3;
+  const step = Math.floor(scaledTime);
+  const blend = scaledTime - step;
+  const easedBlend = blend * blend * (3 - 2 * blend);
+  const sample = (index: number) => {
+    const value = Math.sin(seed * 0.0001 + index * 127.1) * 43758.5453;
+    return value - Math.floor(value);
+  };
+  const first = sample(step);
+  return first + (sample(step + 1) - first) * easedBlend;
+}
 
 /**
  * Safe recursive-descent Molang numeric expression compiler (no eval / Function).
- * Supports +, -, *, /, %, parentheses, q.anim_time, query.anim_time, and math.* helpers.
+ * Supports arithmetic, animation time, common runtime queries, variables, and Cobblemon math helpers.
  */
 export function compileMolang(expr: MolangValue): MolangFn {
   if (typeof expr === 'number') {
@@ -49,6 +97,7 @@ export function compileMolang(expr: MolangValue): MolangFn {
   if (!src) return () => 0;
   const cached = compiledExprCache.get(src);
   if (cached) return cached;
+  const randomSeed = hashMolangSource(src);
 
   const num = Number(src);
   if (Number.isFinite(num)) {
@@ -74,12 +123,12 @@ export function compileMolang(expr: MolangValue): MolangFn {
         pos++;
         const right = parseMulDiv();
         const prev = left;
-        left = (t) => prev(t) + right(t);
+        left = (t, context) => prev(t, context) + right(t, context);
       } else if (ch === '-') {
         pos++;
         const right = parseMulDiv();
         const prev = left;
-        left = (t) => prev(t) - right(t);
+        left = (t, context) => prev(t, context) - right(t, context);
       } else {
         break;
       }
@@ -96,22 +145,22 @@ export function compileMolang(expr: MolangValue): MolangFn {
         pos++;
         const right = parseUnary();
         const prev = left;
-        left = (t) => prev(t) * right(t);
+        left = (t, context) => prev(t, context) * right(t, context);
       } else if (ch === '/') {
         pos++;
         const right = parseUnary();
         const prev = left;
-        left = (t) => {
-          const d = right(t);
-          return d === 0 ? 0 : prev(t) / d;
+        left = (t, context) => {
+          const d = right(t, context);
+          return d === 0 ? 0 : prev(t, context) / d;
         };
       } else if (ch === '%') {
         pos++;
         const right = parseUnary();
         const prev = left;
-        left = (t) => {
-          const d = right(t);
-          return d === 0 ? 0 : prev(t) % d;
+        left = (t, context) => {
+          const d = right(t, context);
+          return d === 0 ? 0 : prev(t, context) % d;
         };
       } else {
         break;
@@ -125,7 +174,7 @@ export function compileMolang(expr: MolangValue): MolangFn {
     if (src[pos] === '-') {
       pos++;
       const inner = parseUnary();
-      return (t) => -inner(t);
+      return (t, context) => -inner(t, context);
     }
     if (src[pos] === '+') {
       pos++;
@@ -179,24 +228,56 @@ export function compileMolang(expr: MolangValue): MolangFn {
         const a0 = args[0] ?? (() => 0);
         const a1 = args[1] ?? (() => 0);
         const a2 = args[2] ?? (() => 0);
-        if (ident === 'math.sin') return (t) => Math.sin(a0(t) * DEG2RAD);
-        if (ident === 'math.cos') return (t) => Math.cos(a0(t) * DEG2RAD);
-        if (ident === 'math.abs') return (t) => Math.abs(a0(t));
-        if (ident === 'math.floor') return (t) => Math.floor(a0(t));
-        if (ident === 'math.ceil') return (t) => Math.ceil(a0(t));
-        if (ident === 'math.round') return (t) => Math.round(a0(t));
-        if (ident === 'math.sqrt') return (t) => Math.sqrt(Math.max(0, a0(t)));
-        if (ident === 'math.min') return (t) => Math.min(a0(t), a1(t));
-        if (ident === 'math.max') return (t) => Math.max(a0(t), a1(t));
-        if (ident === 'math.clamp') return (t) => Math.max(a1(t), Math.min(a2(t), a0(t)));
+        const queryContextKey = molangQueryContextKeys[ident];
+        if (queryContextKey) {
+          return (_t, context) => {
+            const value = context?.[queryContextKey];
+            return typeof value === 'number' ? value : 0;
+          };
+        }
+        if (ident === 'math.sin') return (t, context) => Math.sin(a0(t, context) * DEG2RAD);
+        if (ident === 'math.cos') return (t, context) => Math.cos(a0(t, context) * DEG2RAD);
+        if (ident === 'math.abs') return (t, context) => Math.abs(a0(t, context));
+        if (ident === 'math.floor') return (t, context) => Math.floor(a0(t, context));
+        if (ident === 'math.ceil') return (t, context) => Math.ceil(a0(t, context));
+        if (ident === 'math.round') return (t, context) => Math.round(a0(t, context));
+        if (ident === 'math.sqrt') return (t, context) => Math.sqrt(Math.max(0, a0(t, context)));
+        if (ident === 'math.pow') return (t, context) => Math.pow(a0(t, context), a1(t, context));
+        if (ident === 'math.exp') return (t, context) => Math.exp(Math.max(-80, Math.min(80, a0(t, context))));
+        if (ident === 'math.min') return (t, context) => Math.min(a0(t, context), a1(t, context));
+        if (ident === 'math.max') return (t, context) => Math.max(a0(t, context), a1(t, context));
+        if (ident === 'math.clamp') return (t, context) => Math.max(a1(t, context), Math.min(a2(t, context), a0(t, context)));
         if (ident === 'math.mod') {
-          return (t) => {
-            const b = a1(t);
+          return (t, context) => {
+            const b = a1(t, context);
             if (b === 0) return 0;
-            return ((a0(t) % b) + b) % b;
+            return ((a0(t, context) % b) + b) % b;
+          };
+        }
+        if (ident === 'math.random' || ident === 'math.random_integer') {
+          return (t, context) => {
+            const min = args.length > 1 ? a0(t, context) : 0;
+            const max = args.length > 1 ? a1(t, context) : args.length === 1 ? a0(t, context) : 1;
+            const random = sampleMolangNoise(randomSeed, t);
+            if (ident === 'math.random_integer') {
+              return Math.floor(random * (Math.floor(max) - Math.ceil(min) + 1)) + Math.ceil(min);
+            }
+            return min + (max - min) * random;
           };
         }
         return () => 0;
+      }
+
+      const queryContextKey = molangQueryContextKeys[ident];
+      if (queryContextKey) {
+        return (_t, context) => {
+          const value = context?.[queryContextKey];
+          return typeof value === 'number' ? value : 0;
+        };
+      }
+      if (ident.startsWith('variable.') || ident.startsWith('v.')) {
+        const name = ident.startsWith('variable.') ? ident.slice(9) : ident.slice(2);
+        return (_t, context) => context?.variables?.[name] ?? 0;
       }
 
       if (
@@ -226,17 +307,17 @@ export function compileMolang(expr: MolangValue): MolangFn {
   return fn;
 }
 
-type Vec3Evaluator = (t: number, out: [number, number, number]) => void;
+type Vec3Evaluator = (t: number, out: [number, number, number], context?: MolangContext) => void;
 
 function compileVec3(raw: BedrockVec3 | MolangValue, defaultScalar = 0): Vec3Evaluator {
   if (Array.isArray(raw)) {
     const fx = compileMolang(raw[0] ?? defaultScalar);
     const fy = compileMolang(raw[1] ?? defaultScalar);
     const fz = compileMolang(raw[2] ?? defaultScalar);
-    return (t, out) => {
-      out[0] = fx(t);
-      out[1] = fy(t);
-      out[2] = fz(t);
+    return (t, out, context) => {
+      out[0] = fx(t, context);
+      out[1] = fy(t, context);
+      out[2] = fz(t, context);
     };
   }
   const f = compileMolang(raw);
@@ -255,7 +336,7 @@ interface CompiledKeyframe {
   catmull: boolean;
 }
 
-export type ChannelEvaluator = (t: number, out: [number, number, number]) => void;
+export type ChannelEvaluator = (t: number, out: [number, number, number], context?: MolangContext) => void;
 
 function catmullRom(p0: number, p1: number, p2: number, p3: number, u: number): number {
   const u2 = u * u;
@@ -306,14 +387,14 @@ function compileChannel(channel: BedrockChannel | undefined, defaultScalar: numb
   const p0Buf: [number, number, number] = [0, 0, 0];
   const p3Buf: [number, number, number] = [0, 0, 0];
 
-  return (t, out) => {
+  return (t, out, context) => {
     if (t <= frames[0].time) {
-      frames[0].post(t, out);
+      frames[0].post(t, out, context);
       return;
     }
     const lastIdx = frames.length - 1;
     if (t >= frames[lastIdx].time) {
-      frames[lastIdx].pre(t, out);
+      frames[lastIdx].pre(t, out, context);
       return;
     }
     let idx = 0;
@@ -328,14 +409,14 @@ function compileChannel(channel: BedrockChannel | undefined, defaultScalar: numb
     const span = f2.time - f1.time;
     const u = span > 1e-6 ? (t - f1.time) / span : 0;
 
-    f1.post(t, aBuf);
-    f2.pre(t, bBuf);
+    f1.post(t, aBuf, context);
+    f2.pre(t, bBuf, context);
 
     if (f1.catmull || f2.catmull) {
       const f0 = frames[Math.max(0, idx - 1)];
       const f3 = frames[Math.min(lastIdx, idx + 2)];
-      f0.post(t, p0Buf);
-      f3.pre(t, p3Buf);
+      f0.post(t, p0Buf, context);
+      f3.pre(t, p3Buf, context);
       out[0] = catmullRom(p0Buf[0], aBuf[0], bBuf[0], p3Buf[0], u);
       out[1] = catmullRom(p0Buf[1], aBuf[1], bBuf[1], p3Buf[1], u);
       out[2] = catmullRom(p0Buf[2], aBuf[2], bBuf[2], p3Buf[2], u);
@@ -378,7 +459,7 @@ export function getCompiledAnimations(file: BedrockAnimationFile): Map<string, C
         scale: compileChannel(boneAnim.scale, 1),
       });
     }
-    const isLoop = raw.loop === true || raw.loop === 'true' || raw.loop === 'hold_on_last_frame';
+    const isLoop = raw.loop === true || raw.loop === 'true';
     const length = raw.animation_length ?? 4;
     const clip: CompiledClip = {
       name: shortName,
@@ -426,15 +507,31 @@ export function selectAnimationClips(clips: Map<string, CompiledClip>) {
     clips.get('ground_idle') ??
     clips.get('idle') ??
     clips.get('ground_idle_base') ??
+    clips.get('ground_idle_placeholder') ??
     null;
   const battleIdle =
     clips.get('battle_idle') ??
     clips.get('battle_idle_base') ??
+    clips.get('battle_idle_placeholder') ??
     idle;
   const walk =
     clips.get('ground_walk') ??
     clips.get('ground_run') ??
+    clips.get('ground_walk_placeholder') ??
+    clips.get('ground_run_placeholder') ??
     null;
+  const airIdle = clips.get('air_idle') ?? clips.get('flying_idle') ?? null;
+  const airFly = clips.get('air_fly') ?? clips.get('air_fast') ?? null;
+  const airGlide = clips.get('air_glide') ?? null;
+  const airWalk = clips.get('air_walk') ?? null;
+  const airPose = clips.get('air_pose') ?? null;
+  const airBattleIdle =
+    clips.get('air_battle_idle') ??
+    clips.get('battle_idle_air') ??
+    clips.get('battle_air_idle') ??
+    null;
+  const airSleep = clips.get('air_sleep') ?? null;
+  const airborne = Boolean(airIdle || airFly || airGlide || airWalk || airPose || airBattleIdle || airSleep);
   const blink = clips.get('blink') ?? null;
   const cry = clips.get('cry') ?? null;
   const battleCry = clips.get('battle_cry') ?? clips.get('alolan_battle_cry') ?? null;
@@ -451,6 +548,14 @@ export function selectAnimationClips(clips: Map<string, CompiledClip>) {
     idle,
     battleIdle,
     walk,
+    airIdle,
+    airFly,
+    airGlide,
+    airWalk,
+    airPose,
+    airBattleIdle,
+    airSleep,
+    airborne,
     blink,
     cry,
     battleCry,
@@ -486,6 +591,7 @@ export function evaluateClipIntoMap(
   time: number,
   weight: number,
   accum: Map<string, BoneAccum>,
+  context?: MolangContext,
 ) {
   if (weight <= 0.001) return;
   const t = clip.loop && clip.length > 0 ? ((time % clip.length) + clip.length) % clip.length : Math.min(time, clip.length);
@@ -497,21 +603,21 @@ export function evaluateClipIntoMap(
       accum.set(boneName, entry);
     }
     if (ch.rotation) {
-      ch.rotation(t, _rotBuf);
+      ch.rotation(t, _rotBuf, context);
       // Bedrock rotation -> Three.js ZYX signs: (-rx, -ry, +rz) in radians
       entry.rx += -_rotBuf[0] * DEG2RAD * weight;
       entry.ry += -_rotBuf[1] * DEG2RAD * weight;
       entry.rz += _rotBuf[2] * DEG2RAD * weight;
     }
     if (ch.position) {
-      ch.position(t, _posBuf);
+      ch.position(t, _posBuf, context);
       // Bedrock position (1/16 block) -> Three.js (-px/16, +py/16, +pz/16)
       entry.px += (-_posBuf[0] / 16) * weight;
       entry.py += (_posBuf[1] / 16) * weight;
       entry.pz += (_posBuf[2] / 16) * weight;
     }
     if (ch.scale) {
-      ch.scale(t, _scaleBuf);
+      ch.scale(t, _scaleBuf, context);
       entry.sx = THREE.MathUtils.lerp(entry.sx, _scaleBuf[0], weight);
       entry.sy = THREE.MathUtils.lerp(entry.sy, _scaleBuf[1], weight);
       entry.sz = THREE.MathUtils.lerp(entry.sz, _scaleBuf[2], weight);

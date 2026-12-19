@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { SeasonId, WeatherId } from '../game/types';
 import type { AtmosphereProfile } from '../world/environment';
+import { getAmbientEffectPoints } from '../world/ambientEffects';
 
 export interface WorldAtmosphereRig {
   skyMesh: THREE.Mesh;
@@ -11,8 +12,9 @@ export interface WorldAtmosphereRig {
   altarCrystal: THREE.Mesh;
   altarRing: THREE.Mesh;
   altarLight: THREE.PointLight;
-  motesMesh: THREE.InstancedMesh;
-  motesData: Array<{ ox: number; oy: number; oz: number; phase: number; speed: number }>;
+  firefliesMesh: THREE.InstancedMesh;
+  fallingLeavesMesh: THREE.InstancedMesh;
+  beachDustMesh: THREE.InstancedMesh;
   rainMesh: THREE.InstancedMesh;
   seasonalFlakeMesh: THREE.InstancedMesh;
   update: (
@@ -190,29 +192,48 @@ export function createWorldAtmosphere(sunDir: THREE.Vector3): WorldAtmosphereRig
   altarLight.position.set(0, 0.15, 0);
   altarRig.add(altarCrystal, altarRing, altarLight);
 
-  // Floating sunlit meadow motes / night fireflies
-  const moteCount = 64;
-  const moteMat = new THREE.MeshBasicMaterial({
-    color: 0xfef9c3,
+  const fireflyCount = 96;
+  const fireflyMat = new THREE.MeshBasicMaterial({
+    color: 0xd9f99d,
     transparent: true,
-    opacity: 0.72,
+    opacity: 0.88,
+    depthWrite: false,
   });
-  const motesMesh = new THREE.InstancedMesh(
-    new THREE.OctahedronGeometry(0.055, 0),
-    moteMat,
-    moteCount,
+  const firefliesMesh = new THREE.InstancedMesh(
+    new THREE.OctahedronGeometry(0.065, 0),
+    fireflyMat,
+    fireflyCount,
   );
-  motesMesh.frustumCulled = false;
-  const motesData: WorldAtmosphereRig['motesData'] = [];
-  for (let i = 0; i < moteCount; i++) {
-    motesData.push({
-      ox: ((i * 37) % 28) - 14,
-      oy: 0.8 + ((i * 19) % 55) * 0.1,
-      oz: ((i * 53) % 28) - 14,
-      phase: i * 0.73,
-      speed: 0.4 + (i % 5) * 0.14,
-    });
-  }
+  firefliesMesh.frustumCulled = false;
+
+  const fallingLeafCount = 256;
+  const fallingLeafMat = new THREE.MeshBasicMaterial({
+    color: 0xc65d0a,
+    transparent: true,
+    opacity: 0.9,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  const fallingLeavesMesh = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(0.13, 0.025, 0.075),
+    fallingLeafMat,
+    fallingLeafCount,
+  );
+  fallingLeavesMesh.frustumCulled = false;
+
+  const beachDustCount = 192;
+  const beachDustMat = new THREE.MeshBasicMaterial({
+    color: 0xd7bd88,
+    transparent: true,
+    opacity: 0.22,
+    depthWrite: false,
+  });
+  const beachDustMesh = new THREE.InstancedMesh(
+    new THREE.SphereGeometry(0.18, 6, 4),
+    beachDustMat,
+    beachDustCount,
+  );
+  beachDustMesh.frustumCulled = false;
 
   // Rain streaks InstancedMesh
   const rainCount = 220;
@@ -239,7 +260,7 @@ export function createWorldAtmosphere(sunDir: THREE.Vector3): WorldAtmosphereRig
     });
   }
 
-  // Seasonal flakes (snow / cherry blossoms / falling autumn leaves)
+  // Snowfall
   const flakeCount = 140;
   const flakeMat = new THREE.MeshBasicMaterial({
     color: 0xffffff,
@@ -277,13 +298,17 @@ export function createWorldAtmosphere(sunDir: THREE.Vector3): WorldAtmosphereRig
   }
 
   const dummy = new THREE.Object3D();
-  const tempColor = new THREE.Color();
-  const fireflyColor = new THREE.Color(0xd9f99d);
-  const pollenColor = new THREE.Color(0xfef9c3);
-  const petalColors = [new THREE.Color(0xfbcfe8), new THREE.Color(0xf9a8d4), new THREE.Color(0xfef3c7)];
-  const autumnColors = [new THREE.Color(0xf59e0b), new THREE.Color(0xea580c), new THREE.Color(0xb91c1c)];
   const snowColor = new THREE.Color(0xf1f5f9);
-  let lastFlakeSeason: SeasonId | 'snow' | null = null;
+  const hiddenMatrix = new THREE.Matrix4().compose(
+    new THREE.Vector3(0, -200, 0),
+    new THREE.Quaternion(),
+    new THREE.Vector3(0.001, 0.001, 0.001),
+  );
+  for (const mesh of [firefliesMesh, fallingLeavesMesh, beachDustMesh]) {
+    for (let i = 0; i < mesh.count; i++) mesh.setMatrixAt(i, hiddenMatrix);
+    mesh.instanceMatrix.needsUpdate = true;
+  }
+  let lastFlakeSeason: 'snow' | null = null;
 
   const update = (
     elapsed: number,
@@ -335,29 +360,84 @@ export function createWorldAtmosphere(sunDir: THREE.Vector3): WorldAtmosphereRig
     altarRing.rotation.y = -elapsed * 0.55;
     altarLight.intensity = (profile?.isNightKeyLight ? 2.4 : 1.6) + Math.sin(elapsed * 2.6) * 0.35;
 
-    // Motes / Night fireflies
+    const ambientPoints = getAmbientEffectPoints(centerPos.x, centerPos.z, season);
+    const isAmbientWeather = weather !== 'rain' && weather !== 'storm' && weather !== 'snow';
     const fireflyAmt = profile?.fireflyFactor ?? 0;
-    const hideMotes = weather === 'rain' || weather === 'storm' || weather === 'snow';
-    motesMesh.visible = !hideMotes;
-    if (motesMesh.visible) {
-      tempColor.copy(pollenColor).lerp(fireflyColor, fireflyAmt);
-      moteMat.color.copy(tempColor);
-      moteMat.opacity = 0.62 + fireflyAmt * 0.32;
-      for (let i = 0; i < motesData.length; i++) {
-        const m = motesData[i];
-        dummy.position.set(
-          centerPos.x + m.ox + Math.sin(elapsed * m.speed + m.phase) * 0.9,
-          centerPos.y + m.oy + Math.sin(elapsed * (m.speed * 1.3) + m.phase * 1.7) * 0.45,
-          centerPos.z + m.oz + Math.cos(elapsed * m.speed + m.phase) * 0.9,
-        );
-        const pulse = (0.65 + Math.sin(elapsed * (2.4 + fireflyAmt * 2.6) + m.phase) * 0.35) * (1 + fireflyAmt * 0.45);
-        dummy.scale.setScalar(Math.max(0.15, pulse));
-        dummy.rotation.set(0, elapsed + m.phase, 0);
-        dummy.updateMatrix();
-        motesMesh.setMatrixAt(i, dummy.matrix);
+    const activeFireflies = isAmbientWeather && fireflyAmt > 0.08
+      ? ambientPoints.fireflies.slice(0, fireflyCount)
+      : [];
+    firefliesMesh.visible = activeFireflies.length > 0;
+    fireflyMat.opacity = 0.55 + fireflyAmt * 0.38;
+    for (let i = 0; i < fireflyCount; i++) {
+      const point = activeFireflies[i];
+      if (!point) {
+        firefliesMesh.setMatrixAt(i, hiddenMatrix);
+        continue;
       }
-      motesMesh.instanceMatrix.needsUpdate = true;
+      const pulse = 0.65 + (Math.sin(elapsed * 2.8 + point.phase) + 1) * 0.24;
+      dummy.position.set(
+        point.x + Math.sin(elapsed * 0.45 + point.phase) * 0.07,
+        point.y + Math.sin(elapsed * 1.2 + point.phase) * 0.12,
+        point.z + Math.cos(elapsed * 0.45 + point.phase) * 0.07,
+      );
+      dummy.scale.setScalar(point.scale * pulse * (0.65 + fireflyAmt * 0.45));
+      dummy.rotation.set(0, elapsed + point.phase, 0);
+      dummy.updateMatrix();
+      firefliesMesh.setMatrixAt(i, dummy.matrix);
     }
+    firefliesMesh.instanceMatrix.needsUpdate = true;
+
+    const activeLeaves = isAmbientWeather && season === 'autumn'
+      ? ambientPoints.leaves.slice(0, fallingLeafCount)
+      : [];
+    fallingLeavesMesh.visible = activeLeaves.length > 0;
+    for (let i = 0; i < fallingLeafCount; i++) {
+      const point = activeLeaves[i];
+      if (!point) {
+        fallingLeavesMesh.setMatrixAt(i, hiddenMatrix);
+        continue;
+      }
+      const fallDistance = Math.max(0.1, point.y - point.groundY - 0.15);
+      const fall = (elapsed * point.speed + point.phase) % fallDistance;
+      dummy.position.set(
+        point.x + Math.sin(elapsed * 0.8 + point.phase) * 0.22,
+        point.y - fall,
+        point.z + Math.cos(elapsed * 0.65 + point.phase) * 0.22,
+      );
+      dummy.rotation.set(
+        elapsed * 0.9 + point.phase,
+        elapsed * 0.7 + point.phase,
+        Math.sin(elapsed * 1.1 + point.phase) * 0.55,
+      );
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      fallingLeavesMesh.setMatrixAt(i, dummy.matrix);
+    }
+    fallingLeavesMesh.instanceMatrix.needsUpdate = true;
+
+    const activeDust = isAmbientWeather
+      ? ambientPoints.beachDust.slice(0, beachDustCount)
+      : [];
+    beachDustMesh.visible = activeDust.length > 0;
+    for (let i = 0; i < beachDustCount; i++) {
+      const point = activeDust[i];
+      if (!point) {
+        beachDustMesh.setMatrixAt(i, hiddenMatrix);
+        continue;
+      }
+      const drift = elapsed * 0.22 + point.phase;
+      const puff = 0.82 + (Math.sin(elapsed * 0.8 + point.phase) + 1) * 0.12;
+      dummy.position.set(
+        point.x + Math.sin(drift) * 0.18,
+        point.y + Math.sin(drift * 1.5) * 0.07,
+        point.z + Math.cos(drift) * 0.18,
+      );
+      dummy.scale.set(point.scale * puff * 1.65, point.scale * puff * 0.55, point.scale * puff * 1.25);
+      dummy.rotation.set(0, drift, 0);
+      dummy.updateMatrix();
+      beachDustMesh.setMatrixAt(i, dummy.matrix);
+    }
+    beachDustMesh.instanceMatrix.needsUpdate = true;
 
     // Rain & storm streaks
     const isRaining = weather === 'rain' || weather === 'storm';
@@ -391,44 +471,23 @@ export function createWorldAtmosphere(sunDir: THREE.Vector3): WorldAtmosphereRig
       rainMesh.instanceMatrix.needsUpdate = true;
     }
 
-    // Snowflakes, spring blossoms, and falling autumn leaves
-    const flakeMode: SeasonId | 'snow' | null =
-      weather === 'snow'
-        ? 'snow'
-        : !isRaining && (season === 'spring' || season === 'autumn')
-          ? season
-          : null;
+    const flakeMode = weather === 'snow' ? 'snow' : null;
 
     seasonalFlakeMesh.visible = flakeMode !== null;
     if (flakeMode) {
       if (lastFlakeSeason !== flakeMode) {
         lastFlakeSeason = flakeMode;
         for (let i = 0; i < flakeCount; i++) {
-          if (flakeMode === 'snow') {
-            seasonalFlakeMesh.setColorAt(i, snowColor);
-          } else if (flakeMode === 'spring') {
-            seasonalFlakeMesh.setColorAt(i, petalColors[i % petalColors.length]);
-          } else {
-            seasonalFlakeMesh.setColorAt(i, autumnColors[i % autumnColors.length]);
-          }
+          seasonalFlakeMesh.setColorAt(i, snowColor);
         }
         if (seasonalFlakeMesh.instanceColor) {
           seasonalFlakeMesh.instanceColor.needsUpdate = true;
         }
       }
 
-      const activeFlakes = flakeMode === 'snow' ? flakeCount : 48;
-      const fallMult = flakeMode === 'snow' ? 1.15 : flakeMode === 'autumn' ? 0.85 : 0.48;
       for (let i = 0; i < flakeCount; i++) {
-        if (i >= activeFlakes) {
-          dummy.position.set(0, -200, 0);
-          dummy.scale.setScalar(0.001);
-          dummy.updateMatrix();
-          seasonalFlakeMesh.setMatrixAt(i, dummy.matrix);
-          continue;
-        }
         const f = flakeOffsets[i];
-        f.oy -= f.speed * fallMult * dt;
+        f.oy -= f.speed * 1.15 * dt;
         if (f.oy < -1.5) f.oy += 16.0;
         const swayX = Math.sin(elapsed * 1.4 + f.phase) * 0.95;
         const swayZ = Math.cos(elapsed * 1.15 + f.phase) * 0.95;
@@ -442,13 +501,7 @@ export function createWorldAtmosphere(sunDir: THREE.Vector3): WorldAtmosphereRig
           elapsed * 0.9 + f.phase,
           Math.sin(elapsed + f.phase) * 0.6,
         );
-        if (flakeMode === 'snow') {
-          dummy.scale.set(0.85, 2.2, 0.85);
-        } else if (flakeMode === 'autumn') {
-          dummy.scale.set(1.45, 0.75, 1.15);
-        } else {
-          dummy.scale.set(0.9, 0.65, 0.9);
-        }
+        dummy.scale.set(0.85, 2.2, 0.85);
         dummy.updateMatrix();
         seasonalFlakeMesh.setMatrixAt(i, dummy.matrix);
       }
@@ -467,8 +520,12 @@ export function createWorldAtmosphere(sunDir: THREE.Vector3): WorldAtmosphereRig
     (altarCrystal.material as THREE.Material).dispose();
     altarRing.geometry.dispose();
     (altarRing.material as THREE.Material).dispose();
-    motesMesh.geometry.dispose();
-    moteMat.dispose();
+    firefliesMesh.geometry.dispose();
+    fireflyMat.dispose();
+    fallingLeavesMesh.geometry.dispose();
+    fallingLeafMat.dispose();
+    beachDustMesh.geometry.dispose();
+    beachDustMat.dispose();
     rainMesh.geometry.dispose();
     rainMat.dispose();
     seasonalFlakeMesh.geometry.dispose();
@@ -484,8 +541,9 @@ export function createWorldAtmosphere(sunDir: THREE.Vector3): WorldAtmosphereRig
     altarCrystal,
     altarRing,
     altarLight,
-    motesMesh,
-    motesData,
+    firefliesMesh,
+    fallingLeavesMesh,
+    beachDustMesh,
     rainMesh,
     seasonalFlakeMesh,
     update,
@@ -557,7 +615,7 @@ export function enhanceOpaqueTerrainMaterial(mat: THREE.MeshStandardMaterial) {
       float terrainSnowAmt = clamp(uSnowCover * topUp * aboveWater * snowNoise, 0.0, 1.0);
       if (terrainSnowAmt > 0.01) {
         float lumaSnow = dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114));
-        vec3 texturedSnow = vec3(0.91, 0.95, 1.0) * (0.80 + lumaSnow * 0.30);
+        vec3 texturedSnow = vec3(0.80, 0.87, 0.96) * (0.78 + lumaSnow * 0.22);
         diffuseColor.rgb = mix(diffuseColor.rgb, texturedSnow, terrainSnowAmt * 0.90);
       }
       if (uWetness > 0.01) {

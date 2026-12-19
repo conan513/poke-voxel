@@ -19,13 +19,19 @@ import type {
   BlockId,
   ChatMessage,
   PokemonInstance,
+  PokemonWorldPose,
   RemotePlayerState,
   WildSpawnEntity,
   WorldEnvironmentState,
 } from './game/types';
 import { MultiplayerClient } from './network/multiplayerClient';
 import { getMoveVisualStyle } from './three/battleChoreography';
-import { type HudSnapshot, VoxelWorldEngine } from './three/voxelWorldEngine';
+import { getCompanionOffset } from './three/companionPosition';
+import {
+  type AntiAliasingMode,
+  type HudSnapshot,
+  VoxelWorldEngine,
+} from './three/voxelWorldEngine';
 import { DEFAULT_ENVIRONMENT } from './world/environment';
 import { getSpawnPoint } from './world/terrain';
 
@@ -93,6 +99,8 @@ export default function App() {
 
   const [selectedHotbar, setSelectedHotbar] = useState(0);
   const [muted, setMuted] = useState(false);
+  const [antiAliasingMode, setAntiAliasingMode] = useState<AntiAliasingMode>('fxaa');
+  const [supportsPostProcessing, setSupportsPostProcessing] = useState(false);
   const [pokedexOpen, setPokedexOpen] = useState(false);
   const [battle, setBattle] = useState<BattleState | null>(null);
   const [battlePopup, setBattlePopup] = useState<BattleHitPopup | null>(null);
@@ -148,6 +156,7 @@ export default function App() {
   const pvpMyMoveRef = useRef<number | null>(null);
   const playersMapRef = useRef<Map<string, RemotePlayerState>>(new Map());
   const wildListRef = useRef<WildSpawnEntity[]>([]);
+  const networkVersionWarningShown = useRef(false);
   const battleTimersRef = useRef<number[]>([]);
   const playSeqRef = useRef<
     (
@@ -504,7 +513,7 @@ export default function App() {
       onWildInteract: (wild) => startWildBattle(wild),
       onPlayerInteract: (player) => sendPvpChallenge(player),
       onHealAltar: () => healEntireParty(),
-      onPlayerMoveNet: (x, y, z, yaw) => {
+      onPlayerMoveNet: (x, y, z, yaw, companion) => {
         const active = partyRef.current[activeIdxRef.current] ?? partyRef.current[0];
         net.send({
           type: 'player:move',
@@ -515,6 +524,7 @@ export default function App() {
           activeSpecies: active?.speciesSlug ?? 'bulbasaur',
           activeShiny: active?.shiny ?? false,
           inBattle: Boolean(battleRef.current),
+          companion,
         });
       },
       onSetBlockNet: (x, y, z, block) => {
@@ -526,12 +536,18 @@ export default function App() {
       onEnvironmentSync: (env) => {
         envRef.current = env;
       },
+      onAssetError: (message) => showToast(message),
     });
     engineRef.current = engine;
+    setSupportsPostProcessing(engine.supportsPostProcessing());
 
     const unsub = net.subscribe((msg) => {
       switch (msg.type) {
         case 'world:init': {
+          if (msg.protocolVersion !== 2 && !networkVersionWarningShown.current) {
+            networkVersionWarningShown.current = true;
+            showToast('Elavult multiplayer szerver fut. Indítsd újra a játékot a pontos pozíciószinkronhoz.');
+          }
           engine.applyWorldInit(msg.seed, msg.blocks);
           if (msg.environment) {
             envRef.current = msg.environment;
@@ -574,6 +590,10 @@ export default function App() {
         case 'wild:sync': {
           wildListRef.current = msg.wildSpawns;
           engine.syncWildSpawns(msg.wildSpawns);
+          break;
+        }
+        case 'wild:positions': {
+          engine.syncWildPositions(msg.positions);
           break;
         }
         case 'wild:battleLocked': {
@@ -679,6 +699,13 @@ export default function App() {
 
       const active = startParty[0];
       const spawn = getSpawnPoint();
+      const companionOffset = getCompanionOffset(0);
+      const companion: PokemonWorldPose = {
+        x: spawn.x + companionOffset.x,
+        y: spawn.y,
+        z: spawn.z + companionOffset.z,
+        yaw: 0,
+      };
       netRef.current?.connect({
         type: 'player:join',
         name: trainerName.trim() || 'Edző',
@@ -688,6 +715,7 @@ export default function App() {
         x: spawn.x,
         y: spawn.y,
         z: spawn.z,
+        companion,
       });
 
       engineRef.current?.setPartner(active.speciesSlug, active.shiny);
@@ -1013,7 +1041,13 @@ export default function App() {
 
       {gameState === 'paused' && (
         <PauseModal
+          antiAliasingMode={antiAliasingMode}
+          supportsPostProcessing={supportsPostProcessing}
           onResume={() => setGameState('playing')}
+          onSetAntiAliasingMode={(mode) => {
+            engineRef.current?.setAntiAliasingMode(mode);
+            setAntiAliasingMode(mode);
+          }}
           onTeleportSpawn={() => {
             engineRef.current?.teleportToSpawn();
             setGameState('playing');

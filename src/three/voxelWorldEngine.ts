@@ -3,7 +3,9 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
 import { SPECIES_MAP } from '../data/speciesRegistry';
 import { soundEngine } from '../audio/soundEngine';
 import type {
@@ -11,11 +13,13 @@ import type {
   BlockId,
   MoveCategory,
   PokemonType,
+  PokemonWorldPose,
   RemotePlayerState,
   SeasonId,
   TimeOfDayPhase,
   WeatherId,
   WildSpawnEntity,
+  WildWorldPosition,
   WorldEnvironmentState,
 } from '../game/types';
 import {
@@ -50,7 +54,19 @@ import {
   triggerRigHitFlash,
 } from './bedrockModel';
 import { buildChunkGeometry, clearBaseVoxelCache, getFastBaseBlockAt } from './chunkMesher';
-import { getSpeciesAnimations, getSpeciesGeo, getSpeciesThreeTexture } from './cobblemonAssets';
+import {
+  getSpeciesAirborne,
+  getSpeciesAnimations,
+  getSpeciesGeo,
+  getSpeciesThreeTexture,
+  getSpeciesTextureLayers,
+  updateSpeciesTextureAnimations,
+} from './cobblemonAssets';
+import { getCompanionOffset } from './companionPosition';
+import { advanceFlightAltitude, getFlightClearance } from './flightMotion';
+import { getBattleCameraOffset, getBattleCameraYaw } from './battleCamera';
+import { getFallbackWildPose, getMovementAnimationWeight } from './wildPosition';
+import { MotionAwareTAARenderPass } from './temporalAAPass';
 import { createContactShadowTexture, createVoxelAtlasTexture, getPokeballSphereTexture } from './proceduralTextures';
 import { type TrainerRig, animateTrainerRig, buildTrainerRig } from './trainerModel';
 import {
@@ -82,6 +98,8 @@ export interface HudSnapshot {
   autoCycle: boolean;
 }
 
+export type AntiAliasingMode = 'fxaa' | 'taa';
+
 export interface EngineCallbacks {
   onHudUpdate: (snap: HudSnapshot) => void;
   onBlockBroken: (block: BlockId) => void;
@@ -90,10 +108,17 @@ export interface EngineCallbacks {
   onPlayerInteract: (player: RemotePlayerState) => void;
   onHealAltar: () => void;
   onBallThrowRequest: () => BallType | null;
-  onPlayerMoveNet: (x: number, y: number, z: number, yaw: number) => void;
+  onPlayerMoveNet: (
+    x: number,
+    y: number,
+    z: number,
+    yaw: number,
+    companion: PokemonWorldPose,
+  ) => void;
   onSetBlockNet: (x: number, y: number, z: number, block: BlockId) => void;
   onPauseRequest: () => void;
   onEnvironmentSync?: (env: WorldEnvironmentState) => void;
+  onAssetError: (message: string) => void;
 }
 
 interface ChunkGroup {
@@ -112,9 +137,8 @@ interface WildVisual {
   y: number;
   z: number;
   yaw: number;
-  wanderTimer: number;
-  targetX: number;
-  targetZ: number;
+  targetPos: THREE.Vector3;
+  targetYaw: number;
 }
 
 interface RemotePlayerVisual {
@@ -125,6 +149,8 @@ interface RemotePlayerVisual {
   partnerShiny: boolean;
   targetPos: THREE.Vector3;
   targetYaw: number;
+  targetCompanionPos: THREE.Vector3;
+  targetCompanionYaw: number;
 }
 
 interface ProjectileBall {
@@ -141,6 +167,29 @@ const _vec3 = new THREE.Vector3();
 const _vec3b = new THREE.Vector3();
 const _rayDir = new THREE.Vector3();
 
+function getRemoteCompanionPose(
+  player: RemotePlayerState,
+  rig?: AnimatedRig | null,
+): PokemonWorldPose {
+  const pose = player.companion;
+  if (
+    pose &&
+    Number.isFinite(pose.x) &&
+    Number.isFinite(pose.y) &&
+    Number.isFinite(pose.z) &&
+    Number.isFinite(pose.yaw)
+  ) {
+    return pose;
+  }
+  const offset = getCompanionOffset(player.yaw);
+  return {
+    x: player.x + offset.x,
+    y: player.y + (rig?.airborne ? getFlightClearance(rig.height) : 0),
+    z: player.z + offset.z,
+    yaw: player.yaw,
+  };
+}
+
 export class VoxelWorldEngine {
   private container: HTMLElement;
   private callbacks: EngineCallbacks;
@@ -151,7 +200,12 @@ export class VoxelWorldEngine {
   private hemiLight!: THREE.HemisphereLight;
   private rimFillLight!: THREE.DirectionalLight;
   private composer: EffectComposer | null = null;
+  private renderPass: RenderPass | null = null;
+  private fxaaPass: ShaderPass | null = null;
+  private taaPass: MotionAwareTAARenderPass | null = null;
+  private outputPass: OutputPass | null = null;
   private bloomPass: UnrealBloomPass | null = null;
+  private antiAliasingMode: AntiAliasingMode = 'fxaa';
   private atmosphere!: WorldAtmosphereRig;
   private envState: WorldEnvironmentState = { ...DEFAULT_ENVIRONMENT };
   private currentSunVec = SUN_OFFSET.clone().normalize();
@@ -185,10 +239,16 @@ export class VoxelWorldEngine {
   private partnerPos = new THREE.Vector3();
   private partnerSpecies = 'bulbasaur';
   private partnerShiny = false;
+  private partnerRigRequest = 0;
 
   private titleShowcaseRigs: Array<{ rig: AnimatedRig; basePos: THREE.Vector3; phase: number }> = [];
   private wildVisuals = new Map<string, WildVisual>();
+  private wildSpawnStates = new Map<string, WildSpawnEntity>();
+  private pendingWildRigs = new Set<string>();
+  private lastWildPositionAt = 0;
   private remoteVisuals = new Map<string, RemotePlayerVisual>();
+  private remotePartnerRequests = new Map<string, number>();
+  private nextRemotePartnerRequest = 0;
   private projectiles: ProjectileBall[] = [];
   private selectionBox!: THREE.LineSegments;
   private particleInstanced!: THREE.InstancedMesh;
@@ -198,11 +258,18 @@ export class VoxelWorldEngine {
 
   // Battle stage
   private inBattle = false;
+  private battleStageRequest = 0;
+  private battlePlayerRigRequest = 0;
   private battlePlayerRig: AnimatedRig | null = null;
   private battleEnemyRig: AnimatedRig | null = null;
   private battleAnchor = new THREE.Vector3();
+  private battleForwardXZ = new THREE.Vector2(0, -1);
+  private battleLookOffset = new THREE.Vector3();
   private battlePlayerPos = new THREE.Vector3();
   private battleEnemyPos = new THREE.Vector3();
+  private battleCameraYaw = 0;
+  private battleCameraPitch = 0.4;
+  private readonly battleCameraDistance = 9;
   private battlePlayerLunge = 0;
   private battleEnemyLunge = 0;
   private battleShakeTrauma = 0;
@@ -342,7 +409,9 @@ export class VoxelWorldEngine {
     this.scene.add(this.atmosphere.skyMesh);
     this.scene.add(this.atmosphere.cloudGroup);
     this.scene.add(this.atmosphere.altarRig);
-    this.scene.add(this.atmosphere.motesMesh);
+    this.scene.add(this.atmosphere.firefliesMesh);
+    this.scene.add(this.atmosphere.fallingLeavesMesh);
+    this.scene.add(this.atmosphere.beachDustMesh);
     this.scene.add(this.atmosphere.rainMesh);
     this.scene.add(this.atmosphere.seasonalFlakeMesh);
 
@@ -391,7 +460,8 @@ export class VoxelWorldEngine {
 
     const spawn = getSpawnPoint(this.seed);
     this.playerPos.set(spawn.x, spawn.y, spawn.z);
-    this.partnerPos.set(spawn.x + 1.5, spawn.y, spawn.z + 0.8);
+    const companionOffset = getCompanionOffset(0);
+    this.partnerPos.set(spawn.x + companionOffset.x, spawn.y, spawn.z + companionOffset.z);
 
     this.localTrainerRig = buildTrainerRig('#e11d48', this.shadowTex);
     this.scene.add(this.localTrainerRig.root);
@@ -431,10 +501,15 @@ export class VoxelWorldEngine {
 
     if (!this.isSoftwareGl) {
       this.composer = new EffectComposer(this.renderer);
-      this.composer.addPass(new RenderPass(this.scene, this.camera));
-      this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.2, 0.38, 1.12);
+      this.renderPass = new RenderPass(this.scene, this.camera);
+      this.composer.addPass(this.renderPass);
+      this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.035, 0.22, 1.45);
       this.composer.addPass(this.bloomPass);
-      this.composer.addPass(new OutputPass());
+      this.fxaaPass = new ShaderPass(FXAAShader);
+      this.composer.addPass(this.fxaaPass);
+      this.outputPass = new OutputPass();
+      this.composer.addPass(this.outputPass);
+      this.updateFxaaResolution(w, h);
       this.renderer.compile(this.scene, this.camera);
     }
   }
@@ -447,28 +522,48 @@ export class VoxelWorldEngine {
       { slug: 'pikachu', x: 2.2, z: -5.0, yaw: Math.PI - 0.2 },
     ];
     for (const s of spots) {
-      const rig = this.createCreatureRig(s.slug, false);
-      if (!rig) continue;
-      const gy = this.getGroundSurfaceY(s.x, s.z);
-      rig.root.position.set(s.x, gy, s.z);
-      rig.root.rotation.y = s.yaw;
-      this.scene.add(rig.root);
-      this.titleShowcaseRigs.push({
-        rig,
-        basePos: new THREE.Vector3(s.x, gy, s.z),
-        phase: Math.random() * Math.PI * 2,
-      });
+      void this.createCreatureRig(s.slug, false)
+        .then((rig) => {
+          if (this.disposed) return;
+          const gy = this.getGroundSurfaceY(s.x, s.z);
+          rig.root.position.set(s.x, gy, s.z);
+          rig.root.rotation.y = s.yaw;
+          this.scene.add(rig.root);
+          this.titleShowcaseRigs.push({
+            rig,
+            basePos: new THREE.Vector3(s.x, gy, s.z),
+            phase: Math.random() * Math.PI * 2,
+          });
+        })
+        .catch((error: unknown) => this.reportAssetError(s.slug, error));
     }
   }
 
-  public createCreatureRig(slug: string, shiny: boolean): AnimatedRig | null {
-    const geo = getSpeciesGeo(slug);
-    if (!geo) return null;
+  private reportAssetError(slug: string, error: unknown) {
+    const detail = error instanceof Error ? error.message : String(error);
+    this.callbacks.onAssetError(`Pokémon asset betöltési hiba (${slug}): ${detail}`);
+  }
+
+  public async createCreatureRig(slug: string, shiny: boolean): Promise<AnimatedRig> {
     const sp = SPECIES_MAP[slug];
-    const tex = getSpeciesThreeTexture(slug, shiny);
-    const anim = getSpeciesAnimations(slug);
+    if (!sp) throw new Error(`Unknown species "${slug}".`);
+    const [geo, tex, anim, layers] = await Promise.all([
+      getSpeciesGeo(slug, shiny),
+      getSpeciesThreeTexture(slug, shiny),
+      getSpeciesAnimations(slug, shiny),
+      getSpeciesTextureLayers(slug, shiny),
+    ]);
     const scale = (sp?.baseScale ?? 0.8) * 1.15;
-    return buildBedrockModel(geo, tex, scale, this.shadowTex, anim, slug);
+    return buildBedrockModel(
+      geo,
+      tex,
+      scale,
+      this.shadowTex,
+      anim,
+      slug,
+      layers,
+      getSpeciesAirborne(slug),
+    );
   }
 
   public setPartner(slug: string, shiny: boolean) {
@@ -479,16 +574,26 @@ export class VoxelWorldEngine {
   }
 
   private rebuildPartnerRig() {
+    const request = ++this.partnerRigRequest;
+    const slug = this.partnerSpecies;
+    const shiny = this.partnerShiny;
     if (this.partnerRig) {
       this.scene.remove(this.partnerRig.root);
       this.partnerRig = null;
     }
-    const rig = this.createCreatureRig(this.partnerSpecies, this.partnerShiny);
-    if (rig) {
-      rig.root.position.copy(this.partnerPos);
-      this.scene.add(rig.root);
-      this.partnerRig = rig;
-    }
+    void this.createCreatureRig(slug, shiny)
+      .then((rig) => {
+        if (
+          this.disposed ||
+          request !== this.partnerRigRequest ||
+          slug !== this.partnerSpecies ||
+          shiny !== this.partnerShiny
+        ) return;
+        rig.root.position.copy(this.partnerPos);
+        this.scene.add(rig.root);
+        this.partnerRig = rig;
+      })
+      .catch((error: unknown) => this.reportAssetError(slug, error));
   }
 
   public setGameState(state: 'title' | 'playing' | 'paused' | 'gameover') {
@@ -507,6 +612,43 @@ export class VoxelWorldEngine {
       this.localTrainerRig.root.visible = this.thirdPerson;
       if (this.partnerRig) this.partnerRig.root.visible = true;
     }
+  }
+
+  public setAntiAliasingMode(mode: AntiAliasingMode) {
+    if (mode === this.antiAliasingMode) return;
+    if (!this.composer || !this.renderPass) {
+      this.antiAliasingMode = mode;
+      return;
+    }
+
+    if (mode === 'taa') {
+      this.composer.removePass(this.renderPass);
+      this.taaPass = new MotionAwareTAARenderPass(this.scene, this.camera);
+      this.composer.insertPass(this.taaPass, 0);
+    } else if (this.taaPass) {
+      this.composer.removePass(this.taaPass);
+      this.taaPass.dispose();
+      this.taaPass = null;
+      this.composer.insertPass(this.renderPass, 0);
+    }
+    this.antiAliasingMode = mode;
+  }
+
+  public getAntiAliasingMode(): AntiAliasingMode {
+    return this.antiAliasingMode;
+  }
+
+  public supportsPostProcessing(): boolean {
+    return this.composer !== null;
+  }
+
+  private updateFxaaResolution(width: number, height: number) {
+    if (!this.fxaaPass) return;
+    const pixelRatio = this.renderer.getPixelRatio();
+    this.fxaaPass.uniforms.resolution.value.set(
+      1 / (width * pixelRatio),
+      1 / (height * pixelRatio),
+    );
   }
 
   public setEnvironment(partial: Partial<WorldEnvironmentState>) {
@@ -553,6 +695,7 @@ export class VoxelWorldEngine {
 
   public syncWildSpawns(spawns: WildSpawnEntity[]) {
     const incomingIds = new Set(spawns.map((s) => s.id));
+    this.wildSpawnStates = new Map(spawns.map((spawn) => [spawn.id, spawn]));
     for (const [id, vis] of this.wildVisuals.entries()) {
       if (!incomingIds.has(id)) {
         this.scene.remove(vis.rig.root);
@@ -560,30 +703,112 @@ export class VoxelWorldEngine {
       }
     }
     for (const sp of spawns) {
-      const existing = this.wildVisuals.get(sp.id);
+      let existing = this.wildVisuals.get(sp.id);
+      if (existing && (existing.entity.speciesSlug !== sp.speciesSlug || existing.entity.shiny !== sp.shiny)) {
+        this.scene.remove(existing.rig.root);
+        this.wildVisuals.delete(sp.id);
+        existing = undefined;
+      }
       if (existing) {
         existing.entity = sp;
+        existing.targetPos.set(sp.x, sp.y, sp.z);
+        existing.targetYaw = sp.yaw;
         existing.rig.root.visible = !this.inBattle && !sp.inBattleWith;
       } else {
-        const rig = this.createCreatureRig(sp.speciesSlug, sp.shiny);
-        if (!rig) continue;
-        const gy = this.getGroundSurfaceY(sp.x, sp.z);
-        rig.root.position.set(sp.x, gy, sp.z);
-        rig.root.rotation.y = sp.yaw;
-        this.scene.add(rig.root);
-        this.wildVisuals.set(sp.id, {
-          entity: sp,
-          rig,
-          x: sp.x,
-          y: gy,
-          z: sp.z,
-          yaw: sp.yaw,
-          wanderTimer: Math.random() * 3,
-          targetX: sp.x,
-          targetZ: sp.z,
-        });
+        this.ensureWildRig(sp.id);
       }
     }
+  }
+
+  private ensureWildRig(id: string) {
+    if (this.disposed || this.pendingWildRigs.has(id) || this.wildVisuals.has(id)) return;
+    this.pendingWildRigs.add(id);
+    void (async () => {
+      try {
+        while (!this.disposed) {
+          const spawn = this.wildSpawnStates.get(id);
+          if (!spawn) return;
+          const slug = spawn.speciesSlug;
+          const shiny = spawn.shiny;
+          const rig = await this.createCreatureRig(slug, shiny);
+          if (this.disposed) return;
+          const latest = this.wildSpawnStates.get(id);
+          if (!latest) return;
+          if (latest.speciesSlug !== slug || latest.shiny !== shiny) continue;
+
+          const groundY = this.getGroundSurfaceY(latest.x, latest.z);
+          const flightBaseY = groundY + (rig.airborne ? getFlightClearance(rig.height) : 0);
+          const initialY = rig.airborne ? Math.max(groundY + 0.3, flightBaseY - 0.75) : groundY;
+          rig.root.position.set(latest.x, initialY, latest.z);
+          rig.root.rotation.y = latest.yaw;
+          rig.root.visible = !this.inBattle && !latest.inBattleWith;
+          this.scene.add(rig.root);
+          this.wildVisuals.set(id, {
+            entity: latest,
+            rig,
+            x: latest.x,
+            y: initialY,
+            z: latest.z,
+            yaw: latest.yaw,
+            targetPos: new THREE.Vector3(latest.x, latest.y, latest.z),
+            targetYaw: latest.yaw,
+          });
+          return;
+        }
+      } catch (error: unknown) {
+        this.reportAssetError(`wild:${id}`, error);
+      } finally {
+        this.pendingWildRigs.delete(id);
+      }
+    })();
+  }
+
+  public syncWildPositions(positions: WildWorldPosition[]) {
+    this.lastWildPositionAt = Date.now();
+    for (const position of positions) {
+      const state = this.wildSpawnStates.get(position.id);
+      if (!state) continue;
+
+      const updatedState = {
+        ...state,
+        x: position.x,
+        y: position.y,
+        z: position.z,
+        yaw: position.yaw,
+      };
+      this.wildSpawnStates.set(position.id, updatedState);
+
+      const visual = this.wildVisuals.get(position.id);
+      if (!visual) continue;
+      visual.entity = updatedState;
+      visual.targetPos.set(position.x, position.y, position.z);
+      visual.targetYaw = position.yaw;
+    }
+  }
+
+  private loadRemotePartner(id: string, visual: RemotePlayerVisual) {
+    const request = ++this.nextRemotePartnerRequest;
+    const slug = visual.partnerSpecies;
+    const shiny = visual.partnerShiny;
+    this.remotePartnerRequests.set(id, request);
+    void this.createCreatureRig(slug, shiny)
+      .then((rig) => {
+        if (
+          this.disposed ||
+          this.remotePartnerRequests.get(id) !== request ||
+          this.remoteVisuals.get(id) !== visual ||
+          visual.partnerSpecies !== slug ||
+          visual.partnerShiny !== shiny
+        ) return;
+        const pose = getRemoteCompanionPose(visual.state, rig);
+        visual.targetCompanionPos.set(pose.x, pose.y, pose.z);
+        visual.targetCompanionYaw = pose.yaw;
+        rig.root.position.copy(visual.targetCompanionPos);
+        rig.root.rotation.y = visual.targetCompanionYaw;
+        this.scene.add(rig.root);
+        visual.partnerRig = rig;
+      })
+      .catch((error: unknown) => this.reportAssetError(slug, error));
   }
 
   public syncRemotePlayers(players: RemotePlayerState[], selfId: string | null) {
@@ -596,36 +821,44 @@ export class VoxelWorldEngine {
         existing.state = p;
         existing.targetPos.set(p.x, p.y, p.z);
         existing.targetYaw = p.yaw;
+        const companionPose = getRemoteCompanionPose(p, existing.partnerRig);
+        existing.targetCompanionPos.set(
+          companionPose.x,
+          companionPose.y,
+          companionPose.z,
+        );
+        existing.targetCompanionYaw = companionPose.yaw;
         if (existing.partnerSpecies !== p.activeSpecies || existing.partnerShiny !== p.activeShiny) {
           if (existing.partnerRig) this.scene.remove(existing.partnerRig.root);
-          existing.partnerRig = this.createCreatureRig(p.activeSpecies, p.activeShiny);
+          existing.partnerRig = null;
           existing.partnerSpecies = p.activeSpecies;
           existing.partnerShiny = p.activeShiny;
-          if (existing.partnerRig) {
-            existing.partnerRig.root.position.set(p.x + 1.2, p.y, p.z + 0.6);
-            this.scene.add(existing.partnerRig.root);
-          }
+          this.loadRemotePartner(p.id, existing);
         }
       } else {
         const rig = buildTrainerRig(p.color || '#2563eb', this.shadowTex);
         rig.root.position.set(p.x, p.y, p.z);
         rig.root.rotation.y = p.yaw;
         this.scene.add(rig.root);
+        const companionPose = getRemoteCompanionPose(p);
 
-        const partnerRig = this.createCreatureRig(p.activeSpecies, p.activeShiny);
-        if (partnerRig) {
-          partnerRig.root.position.set(p.x + 1.2, p.y, p.z + 0.6);
-          this.scene.add(partnerRig.root);
-        }
-        this.remoteVisuals.set(p.id, {
+        const visual: RemotePlayerVisual = {
           state: p,
           rig,
-          partnerRig,
+          partnerRig: null,
           partnerSpecies: p.activeSpecies,
           partnerShiny: p.activeShiny,
           targetPos: new THREE.Vector3(p.x, p.y, p.z),
           targetYaw: p.yaw,
-        });
+          targetCompanionPos: new THREE.Vector3(
+            companionPose.x,
+            companionPose.y,
+            companionPose.z,
+          ),
+          targetCompanionYaw: companionPose.yaw,
+        };
+        this.remoteVisuals.set(p.id, visual);
+        this.loadRemotePartner(p.id, visual);
       }
     }
     for (const [id, vis] of this.remoteVisuals.entries()) {
@@ -633,11 +866,14 @@ export class VoxelWorldEngine {
         this.scene.remove(vis.rig.root);
         if (vis.partnerRig) this.scene.remove(vis.partnerRig.root);
         this.remoteVisuals.delete(id);
+        this.remotePartnerRequests.delete(id);
       }
     }
   }
 
   public enterBattleStage(playerSlug: string, playerShiny: boolean, enemySlug: string, enemyShiny: boolean) {
+    const stageRequest = ++this.battleStageRequest;
+    const playerRequest = ++this.battlePlayerRigRequest;
     this.inBattle = true;
     this.keys.clear();
     if (document.pointerLockElement === this.renderer.domElement) {
@@ -652,40 +888,72 @@ export class VoxelWorldEngine {
     const groundY = this.getGroundSurfaceY(this.battleAnchor.x, this.battleAnchor.z);
     this.battleAnchor.y = groundY;
 
-    this.battlePlayerPos.set(this.battleAnchor.x - 1.45, groundY, this.battleAnchor.z + 1.0);
-    this.battleEnemyPos.set(this.battleAnchor.x + 1.65, groundY, this.battleAnchor.z - 1.75);
+    const formationDx = 3.1;
+    const formationDz = -2.75;
+    const formationLength = Math.hypot(formationDx, formationDz);
+    const forwardX = formationDx / formationLength;
+    const forwardZ = formationDz / formationLength;
+    const sideX = -forwardZ;
+    const sideZ = forwardX;
+    this.battleForwardXZ.set(forwardX, forwardZ);
+    this.battleLookOffset.set(-forwardX * 0.75, 0, -forwardZ * 0.75);
+    this.battlePlayerPos.set(
+      this.battleAnchor.x - forwardX * 3.6 + sideX * 1.5,
+      groundY,
+      this.battleAnchor.z - forwardZ * 3.6 + sideZ * 1.5,
+    );
+    this.battleEnemyPos.set(
+      this.battleAnchor.x + forwardX * 3.6 - sideX * 1.5,
+      groundY,
+      this.battleAnchor.z + forwardZ * 3.6 - sideZ * 1.5,
+    );
 
     const dxPE = this.battleEnemyPos.x - this.battlePlayerPos.x;
     const dzPE = this.battleEnemyPos.z - this.battlePlayerPos.z;
     const playerYaw = Math.atan2(-dxPE, -dzPE);
     const enemyYaw = Math.atan2(dxPE, dzPE);
+    this.battleCameraYaw = getBattleCameraYaw(playerYaw);
+    this.battleCameraPitch = 0.4;
+    this.mouseDragging = false;
 
-    const pRig = this.createCreatureRig(playerSlug, playerShiny);
-    const eRig = this.createCreatureRig(enemySlug, enemyShiny);
-    if (pRig) {
-      pRig.root.position.copy(this.battlePlayerPos);
-      pRig.root.rotation.y = playerYaw;
-      this.scene.add(pRig.root);
-      this.battlePlayerRig = pRig;
-      triggerRigAction(pRig, 'cry');
-    }
-    if (eRig) {
-      eRig.root.position.copy(this.battleEnemyPos);
-      eRig.root.rotation.y = enemyYaw;
-      this.scene.add(eRig.root);
-      this.battleEnemyRig = eRig;
-      triggerRigAction(eRig, 'cry');
-    }
+    void Promise.all([
+      this.createCreatureRig(playerSlug, playerShiny),
+      this.createCreatureRig(enemySlug, enemyShiny),
+    ])
+      .then(([pRig, eRig]) => {
+        if (this.disposed || !this.inBattle || stageRequest !== this.battleStageRequest) return;
+        if (playerRequest === this.battlePlayerRigRequest) {
+          this.battlePlayerPos.y =
+            this.battleAnchor.y + (pRig.airborne ? getFlightClearance(pRig.height) : 0);
+          pRig.root.position.copy(this.battlePlayerPos);
+          pRig.root.rotation.y = playerYaw;
+          this.scene.add(pRig.root);
+          this.battlePlayerRig = pRig;
+          triggerRigAction(pRig, 'cry');
+        }
+        this.battleEnemyPos.y =
+          this.battleAnchor.y + (eRig.airborne ? getFlightClearance(eRig.height) : 0);
+        eRig.root.position.copy(this.battleEnemyPos);
+        eRig.root.rotation.y = enemyYaw;
+        this.scene.add(eRig.root);
+        this.battleEnemyRig = eRig;
+        triggerRigAction(eRig, 'cry');
+      })
+      .catch((error: unknown) => this.reportAssetError(`${playerSlug}/${enemySlug}`, error));
+    const battleLookX = this.battleAnchor.x + this.battleLookOffset.x;
+    const battleLookY = this.battleAnchor.y + 0.35;
+    const battleLookZ = this.battleAnchor.z + this.battleLookOffset.z;
+    const battleCameraOffset = getBattleCameraOffset(
+      this.battleCameraYaw,
+      this.battleCameraPitch,
+      this.battleCameraDistance,
+    );
     this.camera.position.set(
-      this.battleAnchor.x - 4.85,
-      this.battleAnchor.y + 2.95,
-      this.battleAnchor.z + 3.95,
+      battleLookX + battleCameraOffset.x,
+      battleLookY + battleCameraOffset.y,
+      battleLookZ + battleCameraOffset.z,
     );
-    this.camera.lookAt(
-      this.battleAnchor.x + 0.15,
-      this.battleAnchor.y + 0.35,
-      this.battleAnchor.z - 0.35,
-    );
+    this.camera.lookAt(battleLookX, battleLookY, battleLookZ);
     this.spawnBurst(this.battleEnemyPos.x, groundY + 0.8, this.battleEnemyPos.z, 0xfef08a, 18);
   }
 
@@ -698,21 +966,32 @@ export class VoxelWorldEngine {
 
   public updateBattlePlayerPokemon(slug: string, shiny: boolean) {
     if (!this.inBattle) return;
+    const stageRequest = this.battleStageRequest;
+    const playerRequest = ++this.battlePlayerRigRequest;
     if (this.battlePlayerRig) {
       this.scene.remove(this.battlePlayerRig.root);
       this.battlePlayerRig = null;
     }
     const dxPE = this.battleEnemyPos.x - this.battlePlayerPos.x;
     const dzPE = this.battleEnemyPos.z - this.battlePlayerPos.z;
-    const pRig = this.createCreatureRig(slug, shiny);
-    if (pRig) {
-      pRig.root.position.copy(this.battlePlayerPos);
-      pRig.root.rotation.y = Math.atan2(-dxPE, -dzPE);
-      this.scene.add(pRig.root);
-      this.battlePlayerRig = pRig;
-      triggerRigAction(pRig, 'cry');
-      this.spawnBurst(this.battlePlayerPos.x, this.battleAnchor.y + 0.7, this.battlePlayerPos.z, 0x38bdf8, 16);
-    }
+    void this.createCreatureRig(slug, shiny)
+      .then((pRig) => {
+        if (
+          this.disposed ||
+          !this.inBattle ||
+          stageRequest !== this.battleStageRequest ||
+          playerRequest !== this.battlePlayerRigRequest
+        ) return;
+        this.battlePlayerPos.y =
+          this.battleAnchor.y + (pRig.airborne ? getFlightClearance(pRig.height) : 0);
+        pRig.root.position.copy(this.battlePlayerPos);
+        pRig.root.rotation.y = Math.atan2(-dxPE, -dzPE);
+        this.scene.add(pRig.root);
+        this.battlePlayerRig = pRig;
+        triggerRigAction(pRig, 'cry');
+        this.spawnBurst(this.battlePlayerPos.x, this.battleAnchor.y + 0.7, this.battlePlayerPos.z, 0x38bdf8, 16);
+      })
+      .catch((error: unknown) => this.reportAssetError(slug, error));
   }
 
   public playBattleMoveSequence(params: {
@@ -922,6 +1201,8 @@ export class VoxelWorldEngine {
   }
 
   public exitBattleStage() {
+    this.battleStageRequest += 1;
+    this.battlePlayerRigRequest += 1;
     this.inBattle = false;
     this.exitBattleCleanupOnly();
     this.localTrainerRig.root.visible = this.thirdPerson;
@@ -1030,8 +1311,17 @@ export class VoxelWorldEngine {
     };
 
     const onMouseDown = (e: MouseEvent) => {
-      if (this.gameState !== 'playing' || this.inBattle) return;
+      if (this.gameState !== 'playing') return;
       if (e.target !== this.renderer.domElement) return;
+      if (this.inBattle) {
+        if (e.button === 0) {
+          this.mouseDragging = true;
+          this.lastPointerX = e.clientX;
+          this.lastPointerY = e.clientY;
+          e.preventDefault();
+        }
+        return;
+      }
       if (e.button === 0) {
         this.mouseDragging = true;
         this.lastPointerX = e.clientX;
@@ -1054,7 +1344,21 @@ export class VoxelWorldEngine {
     };
 
     const onMouseMove = (e: MouseEvent) => {
-      if (this.gameState !== 'playing' || this.inBattle) return;
+      if (this.gameState !== 'playing') return;
+      if (this.inBattle) {
+        if (this.mouseDragging) {
+          const dx = e.clientX - this.lastPointerX;
+          const dy = e.clientY - this.lastPointerY;
+          this.lastPointerX = e.clientX;
+          this.lastPointerY = e.clientY;
+          this.battleCameraYaw -= dx * 0.0045;
+          this.battleCameraPitch = Math.max(
+            0.08,
+            Math.min(0.9, this.battleCameraPitch - dy * 0.0045),
+          );
+        }
+        return;
+      }
       if (this.pointerLocked) {
         this.yaw -= e.movementX * 0.0024;
         this.pitch = Math.max(-1.25, Math.min(1.15, this.pitch - e.movementY * 0.0024));
@@ -1090,6 +1394,7 @@ export class VoxelWorldEngine {
       this.renderer.setSize(w, h);
       this.composer?.setSize(w, h);
       this.bloomPass?.resolution.set(w, h);
+      this.updateFxaaResolution(w, h);
     };
 
     const onContextLost = (e: Event) => {
@@ -1516,10 +1821,18 @@ export class VoxelWorldEngine {
     animateTrainerRig(this.localTrainerRig, this.elapsed, horizSpeed / 5.6);
 
     if (this.partnerRig) {
-      const targetPX = this.playerPos.x + Math.cos(this.yaw) * 1.4 - Math.sin(this.yaw) * -0.9;
-      const targetPZ = this.playerPos.z - Math.sin(this.yaw) * 1.4 - Math.cos(this.yaw) * -0.9;
-      const targetPY = this.getGroundSurfaceY(targetPX, targetPZ);
+      const offset = getCompanionOffset(this.yaw);
+      const targetPX = this.playerPos.x + offset.x;
+      const targetPZ = this.playerPos.z + offset.z;
+      const targetGroundY = this.getGroundSurfaceY(targetPX, targetPZ);
+      const targetPY = targetGroundY +
+        (this.partnerRig.airborne
+          ? getFlightClearance(this.partnerRig.height) +
+            Math.sin(this.elapsed * 0.8 + this.partnerRig.root.id) * 0.35
+          : 0);
       const followDamp = 1 - Math.exp(-5 * dt);
+      const previousX = this.partnerPos.x;
+      const previousZ = this.partnerPos.z;
       const dx = targetPX - this.partnerPos.x;
       const dz = targetPZ - this.partnerPos.z;
       const dist = Math.hypot(dx, dz);
@@ -1528,11 +1841,14 @@ export class VoxelWorldEngine {
       } else if (dist > 0.25) {
         this.partnerPos.x += dx * followDamp;
         this.partnerPos.z += dz * followDamp;
-        this.partnerPos.y = THREE.MathUtils.lerp(this.partnerPos.y, targetPY, followDamp * 1.5);
         this.partnerRig.root.rotation.y = Math.atan2(-dx, -dz);
       }
+      this.partnerPos.y = this.partnerRig.airborne
+        ? advanceFlightAltitude(this.partnerPos.y, targetPY, targetGroundY, dt)
+        : THREE.MathUtils.lerp(this.partnerPos.y, targetPY, followDamp * 1.5);
       this.partnerRig.root.position.copy(this.partnerPos);
-      animateBedrockRig(this.partnerRig, this.elapsed, Math.min(1, dist), 0, false, dt);
+      const moved = Math.hypot(this.partnerPos.x - previousX, this.partnerPos.z - previousZ);
+      animateBedrockRig(this.partnerRig, this.elapsed, getMovementAnimationWeight(moved, dt), 0, false, dt);
     }
   }
 
@@ -1875,11 +2191,24 @@ export class VoxelWorldEngine {
       }
 
       const camDamp = 1 - Math.exp(-7 * dt);
-      const swayX = Math.sin(this.elapsed * 0.45) * 0.28;
+      const battleLookX =
+        this.battleAnchor.x +
+        this.battleLookOffset.x +
+        this.battleForwardXZ.x * this.battleCamBias * 0.75;
+      const battleLookY = this.battleAnchor.y + 0.35;
+      const battleLookZ =
+        this.battleAnchor.z +
+        this.battleLookOffset.z +
+        this.battleForwardXZ.y * this.battleCamBias * 0.75;
+      const battleCameraOffset = getBattleCameraOffset(
+        this.battleCameraYaw,
+        this.battleCameraPitch,
+        this.battleCameraDistance,
+      );
       _vec3.set(
-        this.battleAnchor.x - 4.85 + this.battleCamBias * 0.65 + swayX,
-        this.battleAnchor.y + 2.95,
-        this.battleAnchor.z + 3.95 - this.battleCamBias * 0.5,
+        battleLookX + battleCameraOffset.x,
+        battleLookY + battleCameraOffset.y,
+        battleLookZ + battleCameraOffset.z,
       );
       if (this.battleShakeTrauma > 0) {
         const s = this.battleShakeTrauma * this.battleShakeTrauma * 0.45;
@@ -1887,57 +2216,86 @@ export class VoxelWorldEngine {
         _vec3.y += (Math.random() - 0.5) * s;
       }
       this.camera.position.lerp(_vec3, camDamp);
-      _vec3b.set(
-        this.battleAnchor.x + 0.15 + this.battleCamBias * 0.55,
-        this.battleAnchor.y + 0.35,
-        this.battleAnchor.z - 0.35 - this.battleCamBias * 0.45,
-      );
+      _vec3b.set(battleLookX, battleLookY, battleLookZ);
       this.camera.lookAt(_vec3b);
       this.sunLight.position.copy(this.battleAnchor).addScaledVector(this.currentSunVec, 32);
       this.sunLight.target.position.copy(this.battleAnchor);
       return;
     }
 
-    // Wander wild Cobblemon
+    const netDamp = 1 - Math.exp(-10 * dt);
     for (const vis of this.wildVisuals.values()) {
       if (vis.entity.inBattleWith) continue;
-      vis.wanderTimer -= dt;
-      if (vis.wanderTimer <= 0) {
-        vis.wanderTimer = 2.5 + Math.random() * 3.5;
-        const angle = Math.random() * Math.PI * 2;
-        const dist = 1.5 + Math.random() * 3.5;
-        vis.targetX = vis.entity.x + Math.cos(angle) * dist;
-        vis.targetZ = vis.entity.z + Math.sin(angle) * dist;
-      }
-      const dx = vis.targetX - vis.x;
-      const dz = vis.targetZ - vis.z;
-      const dist = Math.hypot(dx, dz);
-      let moving = 0;
-      if (dist > 0.2) {
-        const step = Math.min(dist, dt * 1.45);
-        vis.x += (dx / dist) * step;
-        vis.z += (dz / dist) * step;
-        vis.y = this.getGroundSurfaceY(vis.x, vis.z);
-        vis.yaw = Math.atan2(-dx, -dz);
-        moving = 0.7;
+      const previousX = vis.x;
+      const previousZ = vis.z;
+      if (Date.now() - this.lastWildPositionAt < 500) {
+        const dx = vis.targetPos.x - vis.x;
+        const dy = vis.targetPos.y - vis.y;
+        const dz = vis.targetPos.z - vis.z;
+        vis.x += dx * netDamp;
+        vis.y += dy * netDamp;
+        vis.z += dz * netDamp;
+        const yawDelta = Math.atan2(
+          Math.sin(vis.targetYaw - vis.yaw),
+          Math.cos(vis.targetYaw - vis.yaw),
+        );
+        vis.yaw += yawDelta * netDamp;
+      } else {
+        const pose = getFallbackWildPose(
+          vis.entity.id,
+          vis.entity.x,
+          vis.entity.z,
+          Date.now() / 1000,
+        );
+        const dx = pose.x - vis.x;
+        const dz = pose.z - vis.z;
+        vis.x += dx * netDamp;
+        vis.z += dz * netDamp;
+        const groundY = this.getGroundSurfaceY(pose.x, pose.z);
+        const targetY = vis.rig.airborne
+          ? groundY + getFlightClearance(vis.rig.height) + pose.flightBob
+          : groundY;
+        vis.y += (targetY - vis.y) * netDamp;
+        const yawDelta = Math.atan2(
+          Math.sin(pose.yaw - vis.yaw),
+          Math.cos(pose.yaw - vis.yaw),
+        );
+        vis.yaw += yawDelta * netDamp;
       }
       vis.rig.root.position.set(vis.x, vis.y, vis.z);
       vis.rig.root.rotation.y = vis.yaw;
+      const moved = Math.hypot(vis.x - previousX, vis.z - previousZ);
+      const moving = getMovementAnimationWeight(moved, dt);
       animateBedrockRig(vis.rig, this.elapsed, moving, 0, false, dt);
     }
 
     // Interpolate remote multiplayer players
-    const netDamp = 1 - Math.exp(-10 * dt);
     for (const vis of this.remoteVisuals.values()) {
       const dist = vis.rig.root.position.distanceTo(vis.targetPos);
       vis.rig.root.position.lerp(vis.targetPos, netDamp);
       vis.rig.root.rotation.y = vis.targetYaw;
       animateTrainerRig(vis.rig, this.elapsed, Math.min(1, dist * 2));
       if (vis.partnerRig) {
-        _vec3.set(vis.rig.root.position.x + 1.2, vis.rig.root.position.y, vis.rig.root.position.z + 0.6);
-        vis.partnerRig.root.position.lerp(_vec3, netDamp * 0.7);
-        vis.partnerRig.root.rotation.y = vis.targetYaw;
-        animateBedrockRig(vis.partnerRig, this.elapsed, Math.min(1, dist * 1.5), 0, false, dt);
+        const previousX = vis.partnerRig.root.position.x;
+        const previousZ = vis.partnerRig.root.position.z;
+        vis.partnerRig.root.position.lerp(vis.targetCompanionPos, netDamp);
+        const moved = Math.hypot(
+          vis.partnerRig.root.position.x - previousX,
+          vis.partnerRig.root.position.z - previousZ,
+        );
+        const companionYawDelta = Math.atan2(
+          Math.sin(vis.targetCompanionYaw - vis.partnerRig.root.rotation.y),
+          Math.cos(vis.targetCompanionYaw - vis.partnerRig.root.rotation.y),
+        );
+        vis.partnerRig.root.rotation.y += companionYawDelta * netDamp;
+        animateBedrockRig(
+          vis.partnerRig,
+          this.elapsed,
+          getMovementAnimationWeight(moved, dt),
+          0,
+          false,
+          dt,
+        );
       }
     }
 
@@ -2114,6 +2472,7 @@ export class VoxelWorldEngine {
       const rawDt = Math.max(0, (now - this.lastFrameTime) / 1000);
       this.lastFrameTime = now;
       const dt = Math.min(rawDt, 0.05);
+      updateSpeciesTextureAnimations(dt);
       const simStepDt = this.inBattle ? Math.min(rawDt, 0.18) : dt;
       this.elapsed += simStepDt;
 
@@ -2126,7 +2485,18 @@ export class VoxelWorldEngine {
         this.netSyncTimer -= dt;
         if (this.netSyncTimer <= 0) {
           this.netSyncTimer = 0.1;
-          this.callbacks.onPlayerMoveNet(this.playerPos.x, this.playerPos.y, this.playerPos.z, this.yaw);
+          this.callbacks.onPlayerMoveNet(
+            this.playerPos.x,
+            this.playerPos.y,
+            this.playerPos.z,
+            this.yaw,
+            {
+              x: this.partnerPos.x,
+              y: this.partnerPos.y,
+              z: this.partnerPos.z,
+              yaw: this.partnerRig?.root.rotation.y ?? 0,
+            },
+          );
         }
 
         this.hudSyncTimer -= dt;
@@ -2190,6 +2560,10 @@ export class VoxelWorldEngine {
     clearTimeout(this.frameId);
     this.cleanupListeners();
     this.atmosphere?.dispose();
+    this.taaPass?.dispose();
+    this.fxaaPass?.dispose();
+    this.bloomPass?.dispose();
+    this.outputPass?.dispose();
     this.composer?.dispose();
     for (const ch of this.chunks.values()) {
       this.disposeChunk(ch);

@@ -8,6 +8,7 @@ import {
   type BedrockAnimationFile,
   type BoneAccum,
   type CompiledClip,
+  type MolangContext,
   evaluateClipIntoMap,
   getCompiledAnimations,
   selectAnimationClips,
@@ -68,12 +69,24 @@ export interface AnimatedRig {
   captureScale: number;
   baseScale: number;
   walkPhase: number;
+  movementBlend: number;
   groundedY: number;
+  airborne: boolean;
+  lastAnimationPosition: THREE.Vector3 | null;
+  lastAnimationYaw: number | null;
   legs: THREE.Object3D[];
   height: number;
 }
 
 const DEG2RAD = Math.PI / 180;
+
+function getStablePhase(seed: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < seed.length; i++) {
+    hash = Math.imul(hash ^ seed.charCodeAt(i), 16777619);
+  }
+  return ((hash >>> 0) / 4294967296) * Math.PI * 2;
+}
 
 /**
  * Applies Minecraft Bedrock Euler rotation ([rx, ry, rz] degrees, ZYX order).
@@ -117,27 +130,31 @@ function buildBoxUvGeometry(
   const [sx, sy, sz] = cube.size;
   const inf = cube.inflate ?? 0;
   const mirror = cube.mirror ?? boneMirror;
+  const xEnd = ox + sx;
+  const yEnd = oy + sy;
+  const zEnd = oz + sz;
 
   // Map Bedrock X -> -X so character's right/left matches Three.js right-handed space.
   // Viewer looking at Front (-Z) sees +X_three (xMax = -ox) on LEFT and -X_three (xMin = -(ox+sx)) on RIGHT.
-  const xMin = (-(ox + sx) - inf) / 16;
-  const xMax = (-ox + inf) / 16;
-  const yMin = (oy - inf) / 16;
-  const yMax = (oy + sy + inf) / 16;
-  const zMin = (oz - inf) / 16;
-  const zMax = (oz + sz + inf) / 16;
+  const xMin = (-Math.max(ox, xEnd) - inf) / 16;
+  const xMax = (-Math.min(ox, xEnd) + inf) / 16;
+  const yMin = (Math.min(oy, yEnd) - inf) / 16;
+  const yMax = (Math.max(oy, yEnd) + inf) / 16;
+  const zMin = (Math.min(oz, zEnd) - inf) / 16;
+  const zMax = (Math.max(oz, zEnd) + inf) / 16;
 
   const [u, v] = cube.uv ?? [0, 0];
-  const w = Math.floor(sx);
-  const h = Math.floor(sy);
-  const d = Math.floor(sz);
+  const w = sx;
+  const h = Math.abs(sy);
+  const d = Math.abs(sz);
+  const signedDepth = sz;
 
   const uvRect = (px: number, py: number, pw: number, ph: number, flipX = false): [number, number, number, number] => {
-    const u0 = px / texW;
-    const u1 = (px + pw) / texW;
-    const v1 = 1 - py / texH;
-    const v0 = 1 - (py + ph) / texH;
-    return flipX ? [u1, v0, u0, v1] : [u0, v0, u1, v1];
+    const uMin = Math.min(px, px + pw) / texW;
+    const uMax = Math.max(px, px + pw) / texW;
+    const vBottom = 1 - (py + ph) / texH;
+    const vTop = 1 - py / texH;
+    return flipX !== (pw < 0) ? [uMax, vBottom, uMin, vTop] : [uMin, vBottom, uMax, vTop];
   };
 
   const positions: number[] = [];
@@ -165,7 +182,8 @@ function buildBoxUvGeometry(
   if (sx === 0) {
     const sideSign = ox < 0 ? 1 : ox > 0 ? -1 : 0;
     const x = (-ox + sideSign * inf) / 16;
-    const r = uvRect(u, v + d, Math.max(1, d), Math.max(1, h), mirror);
+    const uvWidth = Math.sign(signedDepth || 1) * Math.max(1, d);
+    const r = uvRect(u, v + d, uvWidth, Math.max(1, h), mirror);
     pushFace(
       [
         [x, yMin, zMax],
@@ -179,7 +197,8 @@ function buildBoxUvGeometry(
   } else if (sz === 0) {
     const frontSign = oz <= 0 ? -1 : 1;
     const z = (oz + frontSign * inf) / 16;
-    const r = uvRect(u + d, v + d, Math.max(1, w), Math.max(1, h), mirror);
+    const uvWidth = Math.sign(w || 1) * Math.max(1, Math.abs(w));
+    const r = uvRect(u, v, uvWidth, Math.max(1, h), mirror);
     pushFace(
       [
         [xMax, yMin, z],
@@ -193,7 +212,8 @@ function buildBoxUvGeometry(
   } else if (sy === 0) {
     const upSign = oy < 0 ? -1 : 1;
     const y = (oy + upSign * inf) / 16;
-    const r = uvRect(u + d, v, Math.max(1, w), Math.max(1, d), mirror);
+    const uvWidth = Math.sign(w || 1) * Math.max(1, Math.abs(w));
+    const r = uvRect(u + signedDepth, v, uvWidth, Math.max(1, d), mirror);
     pushFace(
       [
         [xMax, y, zMin],
@@ -207,6 +227,16 @@ function buildBoxUvGeometry(
   } else {
     // 6-sided box with Minecraft Bedrock box-UV unwrap mapped cleanly to Three.js (-X_bedrock -> +X_three)
     // Front (-Z, North): viewer's left is xMax (-X_bedrock), right is xMin (+X_bedrock)
+    const frontUv = uvRect(u + signedDepth, v + d, w, h, mirror);
+    const backUv = uvRect(u + signedDepth + w + signedDepth, v + d, w, h, mirror);
+    const positiveXUv = mirror
+      ? uvRect(u + d + w, v + d, signedDepth, h, true)
+      : uvRect(u, v + d, signedDepth, h, false);
+    const negativeXUv = mirror
+      ? uvRect(u, v + d, signedDepth, h, true)
+      : uvRect(u + d + w, v + d, signedDepth, h, false);
+    const topUv = uvRect(u + signedDepth, v, w, d, mirror);
+    const bottomUv = uvRect(u + signedDepth + w, v, w, d, mirror);
     pushFace(
       [
         [xMax, yMin, zMin],
@@ -215,7 +245,7 @@ function buildBoxUvGeometry(
         [xMax, yMax, zMin],
       ],
       [0, 0, -1],
-      uvRect(u + d, v + d, w, h, mirror),
+      sz < 0 ? backUv : frontUv,
     );
     // Back (+Z, South): viewer's left is xMin (+X_bedrock), right is xMax (-X_bedrock)
     pushFace(
@@ -226,7 +256,7 @@ function buildBoxUvGeometry(
         [xMin, yMax, zMax],
       ],
       [0, 0, 1],
-      uvRect(u + d + w + d, v + d, w, h, mirror),
+      sz < 0 ? frontUv : backUv,
     );
     // +X_three (Bedrock Right / -X_bedrock): viewer's left is zMax, right is zMin (seamless to Front's xMax edge)
     pushFace(
@@ -237,7 +267,7 @@ function buildBoxUvGeometry(
         [xMax, yMax, zMax],
       ],
       [1, 0, 0],
-      mirror ? uvRect(u + d + w, v + d, d, h, true) : uvRect(u, v + d, d, h, false),
+      sx < 0 ? negativeXUv : positiveXUv,
     );
     // -X_three (Bedrock Left / +X_bedrock): viewer's left is zMin, right is zMax (seamless to Front's xMin edge)
     pushFace(
@@ -248,7 +278,7 @@ function buildBoxUvGeometry(
         [xMin, yMax, zMin],
       ],
       [-1, 0, 0],
-      mirror ? uvRect(u, v + d, d, h, true) : uvRect(u + d + w, v + d, d, h, false),
+      sx < 0 ? positiveXUv : negativeXUv,
     );
     // Top (+Y): bottom edge (v0 = v+d) meets Front's top edge at zMin
     pushFace(
@@ -259,7 +289,7 @@ function buildBoxUvGeometry(
         [xMax, yMax, zMax],
       ],
       [0, 1, 0],
-      uvRect(u + d, v, w, d, mirror),
+      sy < 0 ? bottomUv : topUv,
     );
     // Bottom (-Y): top edge (v1 = v) meets Front's bottom edge at zMin
     pushFace(
@@ -270,7 +300,7 @@ function buildBoxUvGeometry(
         [xMax, yMin, zMin],
       ],
       [0, -1, 0],
-      uvRect(u + d + w, v, w, d, mirror),
+      sy < 0 ? topUv : bottomUv,
     );
   }
 
@@ -295,6 +325,8 @@ export function buildBedrockModel(
   shadowTexture?: THREE.Texture,
   animJson?: BedrockAnimationFile | null,
   slug = '',
+  textureLayers: Array<{ name: string; texture: THREE.Texture; emissive: boolean }> = [],
+  airborne = false,
 ): AnimatedRig {
   const geoDef = geoJson['minecraft:geometry'][0];
   const texW = geoDef.description.texture_width || 64;
@@ -309,6 +341,19 @@ export function buildBedrockModel(
     alphaTest: 0.15,
     side: THREE.DoubleSide,
   });
+  const layerMaterials = textureLayers.map((layer) => new THREE.MeshStandardMaterial({
+    map: layer.texture,
+    color: 0xffffff,
+    emissive: layer.emissive ? 0xffffff : 0x000000,
+    emissiveMap: layer.emissive ? layer.texture : null,
+    emissiveIntensity: layer.emissive ? 1 : 0,
+    transparent: true,
+    alphaTest: 0.05,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    side: THREE.DoubleSide,
+  }));
 
   const root = new THREE.Group();
   const modelRoot = new THREE.Group();
@@ -337,6 +382,7 @@ export function buildBedrockModel(
       mesh.castShadow = true;
       mesh.receiveShadow = true;
 
+      let cubeContainer: THREE.Object3D = group;
       if (cube.rotation && cube.pivot) {
         const pivotHolder = new THREE.Group();
         pivotHolder.position.set(
@@ -345,14 +391,31 @@ export function buildBedrockModel(
           (cube.pivot[2] - pivot[2]) / 16,
         );
         applyBedrockRotation(pivotHolder, cube.rotation);
-        pivotHolder.add(mesh);
-        group.add(pivotHolder);
+        cubeContainer = pivotHolder;
       } else {
         if (cube.rotation) applyBedrockRotation(mesh, cube.rotation);
-        group.add(mesh);
       }
+      cubeContainer.add(mesh);
+      for (const layerMaterial of layerMaterials) {
+        const layerMesh = new THREE.Mesh(geo, layerMaterial);
+        if (cube.rotation && !cube.pivot) applyBedrockRotation(layerMesh, cube.rotation);
+        layerMesh.renderOrder = 1;
+        layerMesh.castShadow = false;
+        layerMesh.receiveShadow = false;
+        cubeContainer.add(layerMesh);
+      }
+      if (cubeContainer !== group) group.add(cubeContainer);
     }
   }
+
+  const compiled = animJson ? getCompiledAnimations(animJson) : null;
+  const clips = compiled ? selectAnimationClips(compiled) : null;
+  const blinkFaceBonePattern = /^(eyelid_|(left|right)_eyelid|pupil_closed_|(left|right)_pupil_closed)/i;
+  const blinkFaceBones = new Set(
+    [...(clips?.blink?.bones.keys() ?? [])]
+      .filter((name) => blinkFaceBonePattern.test(name))
+      .map((name) => name.toLowerCase()),
+  );
 
   // Wire parent hierarchy with local pivot offsets
   const bones = new Map<string, BoneRestEntry>();
@@ -375,19 +438,19 @@ export function buildBedrockModel(
       group,
       restPos: group.position.clone(),
       restRot: [group.rotation.x, group.rotation.y, group.rotation.z],
-      isBlinkEyelid: /^(eyelid_(left|right)|pupil_closed_(left|right)|(left|right)_pupil_closed)$/i.test(def.name),
+      isBlinkEyelid:
+        /^(eyelid_(left|right)|pupil_closed_(left|right)|(left|right)_pupil_closed)$/i.test(def.name) ||
+        blinkFaceBones.has(def.name.toLowerCase()),
     });
   }
-
-  const compiled = animJson ? getCompiledAnimations(animJson) : null;
-  const clips = compiled ? selectAnimationClips(compiled) : null;
 
   const legs: THREE.Object3D[] = [];
   for (const [name, entry] of bones.entries()) {
     const low = name.toLowerCase();
     if (
       (low.includes('leg') || low.includes('thigh') || low.includes('shoulder')) &&
-      !low.includes('2') &&
+      !low.includes('legs') &&
+      !/\d/.test(low) &&
       !low.includes('toe')
     ) {
       legs.push(entry.group);
@@ -411,7 +474,11 @@ export function buildBedrockModel(
     captureScale: 1,
     baseScale: scale,
     walkPhase: 0,
+    movementBlend: 0,
     groundedY: 0,
+    airborne: airborne || Boolean(clips?.airborne),
+    lastAnimationPosition: null,
+    lastAnimationYaw: null,
     legs,
     height: 1,
   };
@@ -541,6 +608,13 @@ function applyAccumulatedPose(
       bone.group.scale.set(1, 1, 1);
     }
 
+    const boneName = bone.group.name.toLowerCase();
+    if (/^wings?_open(?:_|$)/.test(boneName)) {
+      bone.group.visible = rig.airborne;
+    } else if (/^wings?_closed(?:_|$)/.test(boneName)) {
+      bone.group.visible = !rig.airborne;
+    }
+
     if (bone.isBlinkEyelid) {
       const pulledForward = delta !== undefined && delta.pz < -0.0025;
       bone.group.visible = blinking || pulledForward;
@@ -555,8 +629,50 @@ export function animateBedrockRig(
   lungeAmount = 0,
   inBattle = false,
   dt = 0.016,
+  motionContext?: MolangContext,
 ) {
-  const walkWeight = Math.max(0, Math.min(1, speedNorm));
+  const targetWalkWeight = Math.max(0, Math.min(1, speedNorm));
+  const movementDamp = 1 - Math.exp(-12 * Math.max(0, dt));
+  rig.movementBlend += (targetWalkWeight - rig.movementBlend) * movementDamp;
+  const walkWeight = rig.movementBlend;
+  const sampleScale = 0.05 / Math.max(dt, 0.001);
+  const currentYaw = rig.root.rotation.y;
+  let velocityY = 0;
+  let velocityForward = walkWeight * 0.15;
+  let velocityRight = 0;
+  let yawChange = 0;
+  if (rig.lastAnimationPosition) {
+    const dx = (rig.root.position.x - rig.lastAnimationPosition.x) * sampleScale;
+    const dy = (rig.root.position.y - rig.lastAnimationPosition.y) * sampleScale;
+    const dz = (rig.root.position.z - rig.lastAnimationPosition.z) * sampleScale;
+    velocityY = dy;
+    velocityForward = dx * -Math.sin(currentYaw) + dz * -Math.cos(currentYaw);
+    velocityRight = dx * Math.cos(currentYaw) - dz * Math.sin(currentYaw);
+  }
+  if (rig.lastAnimationYaw !== null) {
+    const yawDelta = Math.atan2(
+      Math.sin(currentYaw - rig.lastAnimationYaw),
+      Math.cos(currentYaw - rig.lastAnimationYaw),
+    );
+    yawChange = yawDelta * 180 / Math.PI * sampleScale;
+  }
+  if (rig.lastAnimationPosition) rig.lastAnimationPosition.copy(rig.root.position);
+  else rig.lastAnimationPosition = rig.root.position.clone();
+  rig.lastAnimationYaw = currentYaw;
+  const animationContext: MolangContext = {
+    ...motionContext,
+    velocityY: motionContext?.velocityY ?? velocityY,
+    velocityUp: motionContext?.velocityUp ?? velocityY,
+    velocityForward: motionContext?.velocityForward ?? velocityForward,
+    velocityRight: motionContext?.velocityRight ?? velocityRight,
+    yawChange: motionContext?.yawChange ?? yawChange,
+    inputForward: motionContext?.inputForward ?? walkWeight,
+    variables: {
+      foot: walkWeight > 0.01 ? 1 : 0,
+      bpm: 0,
+      ...motionContext?.variables,
+    },
+  };
   _accumPool.clear();
 
   // Hit-flash emissive pulse
@@ -568,8 +684,36 @@ export function animateBedrockRig(
     rig.material.emissiveIntensity = 0;
   }
 
-  const idleClip = inBattle ? (rig.clips?.battleIdle ?? rig.clips?.idle) : rig.clips?.idle;
-  const walkClip = rig.clips?.walk ?? null;
+  const airborne = rig.airborne;
+  const idleClip = airborne
+    ? inBattle
+      ? rig.clips?.airBattleIdle ??
+        rig.clips?.airFly ??
+        rig.clips?.airGlide ??
+        rig.clips?.airIdle ??
+        rig.clips?.airSleep ??
+        rig.clips?.airPose ??
+        rig.clips?.battleIdle ??
+        rig.clips?.idle
+      : rig.clips?.airFly ??
+        rig.clips?.airGlide ??
+        rig.clips?.airIdle ??
+        rig.clips?.airSleep ??
+        rig.clips?.airPose ??
+        rig.clips?.idle
+    : inBattle
+      ? rig.clips?.battleIdle ?? rig.clips?.idle
+      : rig.clips?.idle;
+  const walkClip = airborne
+    ? rig.clips?.airFly ??
+      rig.clips?.airGlide ??
+      rig.clips?.airWalk ??
+      rig.clips?.airIdle ??
+      rig.clips?.airSleep ??
+    rig.clips?.airPose ??
+    rig.clips?.walk ??
+    null
+    : rig.clips?.walk ?? null;
 
   let actionProgress = 0;
   let actionActive = false;
@@ -613,20 +757,24 @@ export function animateBedrockRig(
   const idleScale = rig.actionClip?.isFullPose ? Math.max(0, 1 - clipWeight) : 1;
 
   if (idleClip && walkClip && !actionActive) {
-    if (walkWeight < 0.99) {
-      evaluateClipIntoMap(idleClip, time, 1 - walkWeight, _accumPool);
-    }
-    if (walkWeight > 0.01) {
-      rig.walkPhase += dt * (0.7 + walkWeight * 0.65);
-      evaluateClipIntoMap(walkClip, rig.walkPhase, walkWeight, _accumPool);
+    if (idleClip === walkClip) {
+      evaluateClipIntoMap(idleClip, time, 1, _accumPool, animationContext);
+    } else {
+      if (walkWeight < 0.99) {
+        evaluateClipIntoMap(idleClip, time, 1 - walkWeight, _accumPool, animationContext);
+      }
+      if (walkWeight > 0.01) {
+        rig.walkPhase += dt * (0.7 + walkWeight * 0.65);
+        evaluateClipIntoMap(walkClip, rig.walkPhase, walkWeight, _accumPool, animationContext);
+      }
     }
   } else if (idleClip && idleScale > 0.005) {
-    evaluateClipIntoMap(idleClip, time, idleScale, _accumPool);
+    evaluateClipIntoMap(idleClip, time, idleScale, _accumPool, animationContext);
   }
 
   if (actionActive && rig.actionClip && clipWeight > 0.005) {
     const clipTime = actionProgress * rig.actionClip.length;
-    evaluateClipIntoMap(rig.actionClip, clipTime, clipWeight, _accumPool);
+    evaluateClipIntoMap(rig.actionClip, clipTime, clipWeight, _accumPool, animationContext);
   }
 
   // Natural eye blink every ~3.8 seconds for 160ms, or keep eyes closed when fainted
@@ -634,7 +782,7 @@ export function animateBedrockRig(
   const faintClosed = rig.actionKind === 'faint' && actionProgress > 0.25;
   const blinking = faintClosed || (blinkCycle >= 3.55 && blinkCycle <= 3.71);
   if (blinking && rig.clips?.blink && !faintClosed) {
-    evaluateClipIntoMap(rig.clips.blink, blinkCycle - 3.55, 1, _accumPool);
+    evaluateClipIntoMap(rig.clips.blink, blinkCycle - 3.55, 1, _accumPool, animationContext);
   }
 
   applyAccumulatedPose(rig, _accumPool, blinking);
@@ -659,7 +807,12 @@ export function animateBedrockRig(
   }
 
   rig.modelRoot.position.z = -(procForward + lungeAmount * 0.45);
-  rig.modelRoot.position.y = rig.groundedY + procHop;
+  const flightLift = airborne ? Math.min(0.65, Math.max(0.18, rig.height * 0.12)) : 0;
+  const hoverBob = airborne
+    ? Math.sin(Date.now() / 1000 * 2.8 + getStablePhase(rig.slug)) *
+      Math.min(0.06, rig.height * 0.02)
+    : 0;
+  rig.modelRoot.position.y = rig.groundedY + flightLift + hoverBob + procHop;
   rig.modelRoot.rotation.set(procPitch, 0, procRoll);
   rig.modelRoot.scale.set(
     rig.baseScale * procScaleXZ * rig.captureScale,
