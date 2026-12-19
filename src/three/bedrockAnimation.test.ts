@@ -99,3 +99,21 @@ test('airborne clips are exposed for flight and hovering species', () => {
   }));
   assert.equal(airWalkOnly.airborne, true);
 });
+
+test('water idle and swim animation aliases are exposed', () => {
+  const clips = selectAnimationClips(getCompiledAnimations({
+    animations: {
+      'animation.test.surfacewater_idle': {
+        loop: true,
+        bones: { body: { rotation: [0, 0, 0] } },
+      },
+      'animation.test.surfacewater_swim': {
+        loop: true,
+        bones: { tail: { rotation: [0, 20, 0] } },
+      },
+    },
+  }));
+
+  assert.equal(clips.waterIdle?.name, 'surfacewater_idle');
+  assert.equal(clips.waterSwim?.name, 'surfacewater_swim');
+});

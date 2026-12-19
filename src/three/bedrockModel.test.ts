@@ -31,6 +31,51 @@ test('Bedrock cube UVs preserve fractional model dimensions', () => {
   texture.dispose();
 });
 
+test('transparent Pokemon textures use alpha blending and low emissive cutoff', () => {
+  const texture = new THREE.Texture();
+  const emissiveTexture = new THREE.Texture();
+  const rig = buildBedrockModel(
+    {
+      format_version: '1.12.0',
+      'minecraft:geometry': [{
+        description: { identifier: 'test:gengar', texture_width: 128, texture_height: 128 },
+        bones: [{
+          name: 'eyes',
+          cubes: [
+            { origin: [-9, 18.5, -9], size: [7, 7, 1], uv: [103, 86] },
+            { origin: [-5, 20.5, -9], size: [1, 2, 0], uv: [112, 100] },
+          ],
+        }],
+      }],
+    },
+    texture,
+    1,
+    undefined,
+    undefined,
+    'gengar',
+    [{ name: 'emissive', texture: emissiveTexture, emissive: true }],
+  );
+
+  assert.equal(rig.material.transparent, true);
+  assert.equal(rig.material.alphaTest, 0.05);
+  rig.root.traverse((object) => {
+    if (!(object instanceof THREE.Mesh)) return;
+    if (object.material === rig.material) return;
+    assert.ok(Array.isArray(object.material) === false);
+    const material = object.material as THREE.MeshStandardMaterial;
+    assert.equal(material.transparent, true);
+    assert.equal(material.alphaTest, 0.01);
+    assert.equal(material.toneMapped, false);
+  });
+
+  rig.root.traverse((object) => {
+    if (object instanceof THREE.Mesh) object.geometry.dispose();
+  });
+  rig.material.dispose();
+  texture.dispose();
+  emissiveTexture.dispose();
+});
+
 test('negative Bedrock cube sizes keep UVs in bounds and faces outward', () => {
   const texture = new THREE.Texture();
   const rig = buildBedrockModel(
@@ -131,6 +176,23 @@ test('procedural quadruped gait selects limb roots rather than leg groups or seg
       ],
       expected: ['leg_front_left', 'leg_front_right', 'leg_back_left', 'leg_back_right'],
     },
+    {
+      names: [
+        'leg_front_left1',
+        'leg_front_left2',
+        'leg_front_left3',
+        'leg_front_right1',
+        'leg_front_right2',
+        'leg_front_right3',
+        'leg_back_left1',
+        'leg_back_left2',
+        'leg_back_left3',
+        'leg_back_right1',
+        'leg_back_right2',
+        'leg_back_right3',
+      ],
+      expected: ['leg_front_left1', 'leg_front_right1', 'leg_back_left1', 'leg_back_right1'],
+    },
   ];
 
   for (const { names, expected } of cases) {
@@ -159,6 +221,127 @@ test('procedural quadruped gait selects limb roots rather than leg groups or seg
     rig.material.dispose();
     texture.dispose();
   }
+});
+
+test('procedural gait animates Persian-style numbered leg roots', () => {
+  const texture = new THREE.Texture();
+  const legNames = [
+    'leg_front_left1',
+    'leg_front_left2',
+    'leg_front_left3',
+    'leg_front_right1',
+    'leg_front_right2',
+    'leg_front_right3',
+    'leg_back_left1',
+    'leg_back_left2',
+    'leg_back_left3',
+    'leg_back_right1',
+    'leg_back_right2',
+    'leg_back_right3',
+  ];
+  const rig = buildBedrockModel(
+    {
+      format_version: '1.8.0',
+      'minecraft:geometry': [{
+        description: { identifier: 'test:persian', texture_width: 16, texture_height: 16 },
+        bones: [
+          { name: 'body', cubes: [{ origin: [0, 0, 0], size: [1, 1, 1], uv: [0, 0] }] },
+          ...legNames.map((name) => ({ name, parent: 'body' })),
+        ],
+      }],
+    },
+    texture,
+  );
+
+  animateBedrockRig(rig, 0.25, 1, 0, false, 0.1);
+  assert.ok(rig.legs.some((leg) => Math.abs(leg.rotation.x) > 0.01));
+
+  rig.root.traverse((object) => {
+    if (object instanceof THREE.Mesh) object.geometry.dispose();
+  });
+  rig.material.dispose();
+  texture.dispose();
+});
+
+test('swimming rigs blend into their water swim clip', () => {
+  const texture = new THREE.Texture();
+  const rig = buildBedrockModel(
+    {
+      format_version: '1.8.0',
+      'minecraft:geometry': [{
+        description: { identifier: 'test:swimmer', texture_width: 16, texture_height: 16 },
+        bones: [
+          { name: 'body', cubes: [{ origin: [0, 0, 0], size: [1, 1, 1], uv: [0, 0] }] },
+          { name: 'tail', parent: 'body' },
+        ],
+      }],
+    },
+    texture,
+    1,
+    undefined,
+    {
+      animations: {
+        'animation.test.ground_idle': {
+          loop: true,
+          bones: { body: { rotation: [0, 0, 0] }, tail: { rotation: [0, 0, 0] } },
+        },
+        'animation.test.water_idle': {
+          loop: true,
+          bones: { body: { rotation: [0, 0, 0] }, tail: { rotation: [0, 0, 0] } },
+        },
+        'animation.test.water_swim': {
+          loop: true,
+          bones: { tail: { rotation: [0, 90, 0] } },
+        },
+      },
+    },
+  );
+  rig.swimming = true;
+
+  animateBedrockRig(rig, 0.25, 1, 0, false, 0.1);
+  assert.ok((rig.bones.get('tail')?.group.rotation.y ?? 0) < -0.5);
+
+  rig.root.traverse((object) => {
+    if (object instanceof THREE.Mesh) object.geometry.dispose();
+  });
+  rig.material.dispose();
+  texture.dispose();
+});
+
+test('airborne rigs do not create floating circular contact shadows', () => {
+  const texture = new THREE.Texture();
+  const shadowTexture = new THREE.Texture();
+  const rig = buildBedrockModel(
+    {
+      format_version: '1.8.0',
+      'minecraft:geometry': [{
+        description: { identifier: 'test:flying', texture_width: 16, texture_height: 16 },
+        bones: [{
+          name: 'body',
+          cubes: [{ origin: [0, 0, 0], size: [1, 1, 1], uv: [0, 0] }],
+        }],
+      }],
+    },
+    texture,
+    1,
+    shadowTexture,
+    undefined,
+    '',
+    [],
+    true,
+  );
+  let circularShadows = 0;
+  rig.root.traverse((object) => {
+    if (object instanceof THREE.Mesh && object.geometry.type === 'CircleGeometry') {
+      circularShadows++;
+    }
+    if (object instanceof THREE.Mesh) object.geometry.dispose();
+  });
+
+  assert.equal(circularShadows, 0);
+  rig.material.dispose();
+  texture.dispose();
+  shadowTexture.dispose();
 });
 
 test('locomotion animation blends smoothly when movement speed changes', () => {

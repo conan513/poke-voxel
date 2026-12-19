@@ -75,6 +75,7 @@ export interface AnimatedRig {
   lastAnimationPosition: THREE.Vector3 | null;
   lastAnimationYaw: number | null;
   legs: THREE.Object3D[];
+  swimming: boolean;
   height: number;
 }
 
@@ -338,7 +339,8 @@ export function buildBedrockModel(
     roughness: 0.88,
     metalness: 0.0,
     envMapIntensity: 0.15,
-    alphaTest: 0.15,
+    transparent: true,
+    alphaTest: 0.05,
     side: THREE.DoubleSide,
   });
   const layerMaterials = textureLayers.map((layer) => new THREE.MeshStandardMaterial({
@@ -348,10 +350,11 @@ export function buildBedrockModel(
     emissiveMap: layer.emissive ? layer.texture : null,
     emissiveIntensity: layer.emissive ? 1 : 0,
     transparent: true,
-    alphaTest: 0.05,
+    alphaTest: 0.01,
     depthWrite: false,
     polygonOffset: true,
     polygonOffsetFactor: -1,
+    toneMapped: false,
     side: THREE.DoubleSide,
   }));
 
@@ -444,18 +447,21 @@ export function buildBedrockModel(
     });
   }
 
-  const legs: THREE.Object3D[] = [];
+  const limbRoots = new Map<string, THREE.Object3D>();
   for (const [name, entry] of bones.entries()) {
     const low = name.toLowerCase();
     if (
-      (low.includes('leg') || low.includes('thigh') || low.includes('shoulder')) &&
-      !low.includes('legs') &&
-      !/\d/.test(low) &&
-      !low.includes('toe')
-    ) {
-      legs.push(entry.group);
-    }
+      !(low.includes('leg') || low.includes('thigh') || low.includes('shoulder')) ||
+      low.includes('legs') ||
+      low.includes('toe')
+    ) continue;
+
+    const segmentNumber = low.match(/\d+$/)?.[0];
+    if (segmentNumber && segmentNumber !== '1') continue;
+    const limbName = low.replace(/\d+$/, '');
+    if (!limbRoots.has(limbName) || !segmentNumber) limbRoots.set(limbName, entry.group);
   }
+  const legs = [...limbRoots.values()];
 
   const rig: AnimatedRig = {
     slug,
@@ -480,6 +486,7 @@ export function buildBedrockModel(
     lastAnimationPosition: null,
     lastAnimationYaw: null,
     legs,
+    swimming: false,
     height: 1,
   };
 
@@ -510,7 +517,7 @@ export function buildBedrockModel(
   rig.height = height;
 
   // Contact shadow disc
-  if (shadowTexture) {
+  if (shadowTexture && !rig.airborne) {
     const radius = Math.max(0.4, Math.min(1.4, (bbox.max.x - bbox.min.x) * 0.55));
     const shadowMat = new THREE.MeshBasicMaterial({
       map: shadowTexture,
@@ -685,7 +692,9 @@ export function animateBedrockRig(
   }
 
   const airborne = rig.airborne;
-  const idleClip = airborne
+  const idleClip = rig.swimming
+    ? rig.clips?.waterIdle ?? rig.clips?.idle
+    : airborne
     ? inBattle
       ? rig.clips?.airBattleIdle ??
         rig.clips?.airFly ??
@@ -704,7 +713,9 @@ export function animateBedrockRig(
     : inBattle
       ? rig.clips?.battleIdle ?? rig.clips?.idle
       : rig.clips?.idle;
-  const walkClip = airborne
+  const walkClip = rig.swimming
+    ? rig.clips?.waterSwim ?? rig.clips?.walk ?? null
+    : airborne
     ? rig.clips?.airFly ??
       rig.clips?.airGlide ??
       rig.clips?.airWalk ??
@@ -787,7 +798,7 @@ export function animateBedrockRig(
 
   applyAccumulatedPose(rig, _accumPool, blinking);
 
-  // Poser procedural walk fallback for species whose .animation.json uses poser quadwalk/bipedwalk
+  // Use procedural gait when the species has no dedicated walk clip.
   if (!walkClip && !actionActive && walkWeight > 0.05 && rig.legs.length > 0) {
     const amp = walkWeight * 0.48;
     const isQuad = rig.legs.length >= 4;
@@ -804,6 +815,19 @@ export function animateBedrockRig(
             : -1;
       leg.rotation.x += Math.sin(time * 9) * amp * diagonalSign;
     });
+  }
+
+  if (rig.swimming && !walkClip && !actionActive && walkWeight > 0.05) {
+    let tailIndex = 0;
+    for (const [name, bone] of rig.bones) {
+      const low = name.toLowerCase();
+      if (/(^|_)tail(?:_|$|\d)/.test(low)) {
+        const segment = Number(low.match(/(\d+)$/)?.[1] ?? tailIndex++);
+        bone.group.rotation.y += Math.sin(time * 7 - segment * 0.45) * 0.22 * walkWeight;
+      } else if (/(^|_)(fin|flipper|tentacle|paddle)(?:_|$|\d)/.test(low)) {
+        bone.group.rotation.z += Math.sin(time * 8 + tailIndex++ * 0.7) * 0.18 * walkWeight;
+      }
+    }
   }
 
   rig.modelRoot.position.z = -(procForward + lungeAmount * 0.45);

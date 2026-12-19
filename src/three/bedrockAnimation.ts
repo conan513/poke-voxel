@@ -477,11 +477,19 @@ export function getCompiledAnimations(file: BedrockAnimationFile): Map<string, C
     map.get('battle_idle') ??
     map.get('ground_idle') ??
     map.get('idle') ??
-    map.get('ground_idle_base');
+    map.get('ground_idle_base') ??
+    map.get('water_idle') ??
+    map.get('surfacewater_idle') ??
+    map.get('water_surface_idle');
   if (refIdle) {
     const tmp: [number, number, number] = [0, 0, 0];
     for (const clip of map.values()) {
-      if (clip === refIdle || /^(ground_idle|battle_idle|idle|ground_walk|ground_run)/.test(clip.name)) {
+      if (
+        clip === refIdle ||
+        /^(ground_idle|battle_idle|idle|ground_walk|ground_run|water_|surfacewater_|water_surface_|surface_water_)/.test(
+          clip.name,
+        )
+      ) {
         clip.isFullPose = true;
         continue;
       }
@@ -520,6 +528,19 @@ export function selectAnimationClips(clips: Map<string, CompiledClip>) {
     clips.get('ground_walk_placeholder') ??
     clips.get('ground_run_placeholder') ??
     null;
+  const waterIdle =
+    clips.get('water_idle') ??
+    clips.get('surfacewater_idle') ??
+    clips.get('water_surface_idle') ??
+    clips.get('surface_water_idle') ??
+    null;
+  const waterSwim =
+    clips.get('water_swim') ??
+    clips.get('surfacewater_swim') ??
+    clips.get('water_surface_swim') ??
+    clips.get('surface_water_swim') ??
+    clips.get('swim') ??
+    null;
   const airIdle = clips.get('air_idle') ?? clips.get('flying_idle') ?? null;
   const airFly = clips.get('air_fly') ?? clips.get('air_fast') ?? null;
   const airGlide = clips.get('air_glide') ?? null;
@@ -548,6 +569,8 @@ export function selectAnimationClips(clips: Map<string, CompiledClip>) {
     idle,
     battleIdle,
     walk,
+    waterIdle,
+    waterSwim,
     airIdle,
     airFly,
     airGlide,

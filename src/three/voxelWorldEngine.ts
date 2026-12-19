@@ -33,11 +33,11 @@ import {
   getTimePhase,
 } from '../world/environment';
 import {
-  BIOME_LABELS_HU,
   CHUNK_SIZE,
   WORLD_HEIGHT,
   WORLD_SEED,
   blockKey,
+  getBiomeLabelHu,
   getBiomeAt,
   getBlockAt,
   getSpawnPoint,
@@ -412,18 +412,21 @@ export class VoxelWorldEngine {
     this.scene.add(this.atmosphere.firefliesMesh);
     this.scene.add(this.atmosphere.fallingLeavesMesh);
     this.scene.add(this.atmosphere.beachDustMesh);
+    this.scene.add(this.atmosphere.biomeParticlesMesh);
     this.scene.add(this.atmosphere.rainMesh);
     this.scene.add(this.atmosphere.seasonalFlakeMesh);
 
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
-    const { colorTexture, bumpTexture, roughnessTexture } = createVoxelAtlasTexture(maxAniso);
+    const { colorTexture, ready: textureReady } = createVoxelAtlasTexture(maxAniso);
+    void textureReady.catch((error: unknown) => {
+      this.callbacks.onAssetError(
+        `Bare Bones world textures failed to load: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
     this.shadowTex = createContactShadowTexture();
 
     this.opaqueMat = new THREE.MeshStandardMaterial({
       map: colorTexture,
-      bumpMap: bumpTexture,
-      bumpScale: 0.065,
-      roughnessMap: roughnessTexture,
       vertexColors: true,
       roughness: 0.92,
       metalness: 0.02,
@@ -447,7 +450,6 @@ export class VoxelWorldEngine {
 
     this.waterMat = new THREE.MeshStandardMaterial({
       map: colorTexture,
-      roughnessMap: roughnessTexture,
       vertexColors: true,
       transparent: true,
       opacity: 0.82,
@@ -1525,6 +1527,14 @@ export class VoxelWorldEngine {
     return getTerrainHeight(bx, bz, this.seed) + 1;
   }
 
+  private isPokemonInWater(rig: AnimatedRig, x: number, y: number, z: number): boolean {
+    const bx = Math.floor(x);
+    const bz = Math.floor(z);
+    const bodyY = Math.floor(y + Math.max(0.12, Math.min(0.7, rig.height * 0.45)));
+    return this.fastBlockAt(bx, Math.floor(y + 0.1), bz) === 5 ||
+      this.fastBlockAt(bx, bodyY, bz) === 5;
+  }
+
   private syncChunksImmediate(centerCx: number, centerCz: number, radius: number) {
     for (let dx = -radius; dx <= radius; dx++) {
       for (let dz = -radius; dz <= radius; dz++) {
@@ -1848,6 +1858,12 @@ export class VoxelWorldEngine {
         : THREE.MathUtils.lerp(this.partnerPos.y, targetPY, followDamp * 1.5);
       this.partnerRig.root.position.copy(this.partnerPos);
       const moved = Math.hypot(this.partnerPos.x - previousX, this.partnerPos.z - previousZ);
+      this.partnerRig.swimming = this.isPokemonInWater(
+        this.partnerRig,
+        this.partnerPos.x,
+        this.partnerPos.y,
+        this.partnerPos.z,
+      );
       animateBedrockRig(this.partnerRig, this.elapsed, getMovementAnimationWeight(moved, dt), 0, false, dt);
     }
   }
@@ -2266,6 +2282,7 @@ export class VoxelWorldEngine {
       vis.rig.root.rotation.y = vis.yaw;
       const moved = Math.hypot(vis.x - previousX, vis.z - previousZ);
       const moving = getMovementAnimationWeight(moved, dt);
+      vis.rig.swimming = this.isPokemonInWater(vis.rig, vis.x, vis.y, vis.z);
       animateBedrockRig(vis.rig, this.elapsed, moving, 0, false, dt);
     }
 
@@ -2288,6 +2305,12 @@ export class VoxelWorldEngine {
           Math.cos(vis.targetCompanionYaw - vis.partnerRig.root.rotation.y),
         );
         vis.partnerRig.root.rotation.y += companionYawDelta * netDamp;
+        vis.partnerRig.swimming = this.isPokemonInWater(
+          vis.partnerRig,
+          vis.partnerRig.root.position.x,
+          vis.partnerRig.root.position.y,
+          vis.partnerRig.root.position.z,
+        );
         animateBedrockRig(
           vis.partnerRig,
           this.elapsed,
@@ -2442,6 +2465,7 @@ export class VoxelWorldEngine {
       this.envState.season,
       this.envState.weather,
       this.lightningFlash,
+      this.seed,
     );
   }
 
@@ -2508,7 +2532,7 @@ export class VoxelWorldEngine {
             x: Math.round(this.playerPos.x),
             y: Math.round(this.playerPos.y),
             z: Math.round(this.playerPos.z),
-            biomeLabel: BIOME_LABELS_HU[biome],
+            biomeLabel: getBiomeLabelHu(biome),
             nearAltar: this.isNearAltar(),
             targetWild: this.findNearestWild(5.5),
             targetPlayer: this.findNearestRemotePlayer(5.5),

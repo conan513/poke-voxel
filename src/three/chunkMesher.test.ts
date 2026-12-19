@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { CHUNK_SIZE, WORLD_HEIGHT, WORLD_SEED, getBaseBlockAt } from '../world/terrain';
+import * as THREE from 'three';
+import {
+  CHUNK_SIZE,
+  WORLD_HEIGHT,
+  WORLD_SEED,
+  getBaseBlockAt,
+  getBiomeLandmarksInBounds,
+  getTerrainHeight,
+  isSolidBlock,
+} from '../world/terrain';
 import {
   buildChunkGeometry,
   computeVertexAo,
@@ -28,6 +37,47 @@ test('buildChunkGeometry generates valid vertex-colored smooth-lit chunk buffers
   assert.equal(colAttr.count, posAttr.count);
   assert.equal(isOpaqueForCulling(1), true);
   assert.equal(isOpaqueForCulling(5), false);
+});
+
+test('biome chunk meshes expose different terrain heights, palettes, and vegetation density', () => {
+  const plains = buildChunkGeometry(-1875, -1875, new Map(), WORLD_SEED);
+  const highlands = buildChunkGeometry(-1875, -1251, new Map(), WORLD_SEED);
+  const plainsColors = plains.opaqueGeo!.getAttribute('color');
+  const highlandsColors = highlands.opaqueGeo!.getAttribute('color');
+  const plainsPositions = plains.opaqueGeo!.getAttribute('position');
+  const highlandPositions = highlands.opaqueGeo!.getAttribute('position');
+
+  const meanColor = (
+    colors: THREE.BufferAttribute | THREE.InterleavedBufferAttribute,
+  ): [number, number, number] => {
+    const total: [number, number, number] = [0, 0, 0];
+    for (let i = 0; i < colors.count; i++) {
+      total[0] += colors.getX(i);
+      total[1] += colors.getY(i);
+      total[2] += colors.getZ(i);
+    }
+    return [
+      total[0] / colors.count,
+      total[1] / colors.count,
+      total[2] / colors.count,
+    ];
+  };
+  const maxHeight = (positions: THREE.BufferAttribute | THREE.InterleavedBufferAttribute) => {
+    let max = -Infinity;
+    for (let i = 0; i < positions.count; i++) max = Math.max(max, positions.getY(i));
+    return max;
+  };
+
+  const plainsPalette = meanColor(plainsColors);
+  const highlandsPalette = meanColor(highlandsColors);
+  const paletteDistance = Math.hypot(
+    plainsPalette[0] - highlandsPalette[0],
+    plainsPalette[1] - highlandsPalette[1],
+    plainsPalette[2] - highlandsPalette[2],
+  );
+  assert.ok(paletteDistance > 0.08);
+  assert.ok(maxHeight(highlandPositions) > maxHeight(plainsPositions) + 8);
+  assert.ok(highlands.cutoutGeo!.getAttribute('position').count > 0);
 });
 
 test('fast cached chunk voxel grid and O(1) lookup match getBaseBlockAt across altar, trees, and biomes', () => {
@@ -63,5 +113,26 @@ test('fast cached chunk voxel grid and O(1) lookup match getBaseBlockAt across a
       getFastBaseBlockAt(wx, wy, wz, WORLD_SEED),
       getBaseBlockAt(wx, wy, wz, WORLD_SEED),
     );
+  }
+});
+
+test('biome landmarks remain solid and consistent across chunk boundaries', () => {
+  const landmarks = getBiomeLandmarksInBounds(-512, 512, -512, 512, WORLD_SEED);
+  const landmark = landmarks.find((candidate) =>
+    candidate.blocks.some((block) =>
+      Math.floor(block.x / CHUNK_SIZE) !== Math.floor(candidate.x / CHUNK_SIZE) ||
+      Math.floor(block.z / CHUNK_SIZE) !== Math.floor(candidate.z / CHUNK_SIZE),
+    ),
+  );
+  assert.ok(landmark, 'expected a generated landmark to cross a chunk edge');
+
+  const blocksAboveTerrain = landmark.blocks.filter(
+    (block) => block.y > getTerrainHeight(block.x, block.z, WORLD_SEED),
+  );
+  assert.ok(blocksAboveTerrain.length > 0);
+  for (const block of blocksAboveTerrain.slice(0, 20)) {
+    assert.equal(getBaseBlockAt(block.x, block.y, block.z, WORLD_SEED), block.block);
+    assert.equal(getFastBaseBlockAt(block.x, block.y, block.z, WORLD_SEED), block.block);
+    assert.equal(isSolidBlock(block.block), true);
   }
 });

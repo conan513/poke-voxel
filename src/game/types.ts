@@ -119,6 +119,17 @@ export interface WildSpawnEntity {
   inBattleWith?: string | null;
 }
 
+export interface PokemonWorldPose {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+}
+
+export interface WildWorldPosition extends PokemonWorldPose {
+  id: string;
+}
+
 export interface RemotePlayerState {
   id: string;
   name: string;
@@ -130,6 +141,7 @@ export interface RemotePlayerState {
   activeSpecies: string;
   activeShiny: boolean;
   inBattle: boolean;
+  companion?: PokemonWorldPose;
 }
 
 export interface ChatMessage {
@@ -190,6 +202,7 @@ export type ClientToServerMessage =
       x: number;
       y: number;
       z: number;
+      companion: PokemonWorldPose;
     }
   | {
       type: 'player:move';
@@ -200,6 +213,7 @@ export type ClientToServerMessage =
       activeSpecies: string;
       activeShiny: boolean;
       inBattle: boolean;
+      companion: PokemonWorldPose;
     }
   | {
       type: 'world:setBlock';
@@ -249,6 +263,7 @@ export type ServerToClientMessage =
   | {
       type: 'world:init';
       playerId: string;
+      protocolVersion?: number;
       seed: number;
       players: RemotePlayerState[];
       blocks: Array<{ x: number; y: number; z: number; block: BlockId }>;
@@ -260,6 +275,7 @@ export type ServerToClientMessage =
   | { type: 'player:joined'; player: RemotePlayerState }
   | { type: 'player:updated'; player: RemotePlayerState }
   | { type: 'player:left'; playerId: string }
+  | { type: 'wild:positions'; positions: WildWorldPosition[] }
   | { type: 'world:blockUpdated'; x: number; y: number; z: number; block: BlockId }
   | { type: 'wild:sync'; wildSpawns: WildSpawnEntity[] }
   | { type: 'wild:battleLocked'; wildId: string; byPlayerId: string | null }

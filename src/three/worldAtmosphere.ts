@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { SeasonId, WeatherId } from '../game/types';
 import type { AtmosphereProfile } from '../world/environment';
 import { getAmbientEffectPoints } from '../world/ambientEffects';
+import { WORLD_SEED } from '../world/terrain';
 
 export interface WorldAtmosphereRig {
   skyMesh: THREE.Mesh;
@@ -15,6 +16,7 @@ export interface WorldAtmosphereRig {
   firefliesMesh: THREE.InstancedMesh;
   fallingLeavesMesh: THREE.InstancedMesh;
   beachDustMesh: THREE.InstancedMesh;
+  biomeParticlesMesh: THREE.InstancedMesh;
   rainMesh: THREE.InstancedMesh;
   seasonalFlakeMesh: THREE.InstancedMesh;
   update: (
@@ -25,6 +27,7 @@ export interface WorldAtmosphereRig {
     season?: SeasonId,
     weather?: WeatherId,
     lightningFlash?: number,
+    seed?: number,
   ) => void;
   dispose: () => void;
 }
@@ -235,6 +238,21 @@ export function createWorldAtmosphere(sunDir: THREE.Vector3): WorldAtmosphereRig
   );
   beachDustMesh.frustumCulled = false;
 
+  const biomeParticleCount = 384;
+  const biomeParticleMat = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    opacity: 0.82,
+    depthWrite: false,
+    toneMapped: false,
+  });
+  const biomeParticlesMesh = new THREE.InstancedMesh(
+    new THREE.IcosahedronGeometry(0.055, 0),
+    biomeParticleMat,
+    biomeParticleCount,
+  );
+  biomeParticlesMesh.frustumCulled = false;
+
   // Rain streaks InstancedMesh
   const rainCount = 220;
   const rainMat = new THREE.MeshBasicMaterial({
@@ -304,11 +322,12 @@ export function createWorldAtmosphere(sunDir: THREE.Vector3): WorldAtmosphereRig
     new THREE.Quaternion(),
     new THREE.Vector3(0.001, 0.001, 0.001),
   );
-  for (const mesh of [firefliesMesh, fallingLeavesMesh, beachDustMesh]) {
+  for (const mesh of [firefliesMesh, fallingLeavesMesh, beachDustMesh, biomeParticlesMesh]) {
     for (let i = 0; i < mesh.count; i++) mesh.setMatrixAt(i, hiddenMatrix);
     mesh.instanceMatrix.needsUpdate = true;
   }
   let lastFlakeSeason: 'snow' | null = null;
+  let lastBiomeParticlePoints: ReturnType<typeof getAmbientEffectPoints>['biomeParticles'] | null = null;
 
   const update = (
     elapsed: number,
@@ -318,6 +337,7 @@ export function createWorldAtmosphere(sunDir: THREE.Vector3): WorldAtmosphereRig
     season: SeasonId = 'spring',
     weather: WeatherId = 'clear',
     lightningFlash = 0,
+    seed = WORLD_SEED,
   ) => {
     skyMesh.position.copy(centerPos);
     const skyUniforms = (skyMesh.material as THREE.ShaderMaterial).uniforms;
@@ -360,8 +380,8 @@ export function createWorldAtmosphere(sunDir: THREE.Vector3): WorldAtmosphereRig
     altarRing.rotation.y = -elapsed * 0.55;
     altarLight.intensity = (profile?.isNightKeyLight ? 2.4 : 1.6) + Math.sin(elapsed * 2.6) * 0.35;
 
-    const ambientPoints = getAmbientEffectPoints(centerPos.x, centerPos.z, season);
-    const isAmbientWeather = weather !== 'rain' && weather !== 'storm' && weather !== 'snow';
+    const ambientPoints = getAmbientEffectPoints(centerPos.x, centerPos.z, season, seed);
+    const isAmbientWeather = weather !== 'rain' && weather !== 'storm';
     const fireflyAmt = profile?.fireflyFactor ?? 0;
     const activeFireflies = isAmbientWeather && fireflyAmt > 0.08
       ? ambientPoints.fireflies.slice(0, fireflyCount)
@@ -438,6 +458,50 @@ export function createWorldAtmosphere(sunDir: THREE.Vector3): WorldAtmosphereRig
       beachDustMesh.setMatrixAt(i, dummy.matrix);
     }
     beachDustMesh.instanceMatrix.needsUpdate = true;
+
+    const activeBiomeParticles = isAmbientWeather
+      ? ambientPoints.biomeParticles.slice(0, biomeParticleCount)
+      : [];
+    biomeParticlesMesh.visible = activeBiomeParticles.length > 0;
+    if (lastBiomeParticlePoints !== ambientPoints.biomeParticles) {
+      const color = new THREE.Color();
+      for (let i = 0; i < biomeParticleCount; i++) {
+        const point = ambientPoints.biomeParticles[i];
+        biomeParticlesMesh.setColorAt(i, point ? color.setHex(point.color) : color.setHex(0xffffff));
+      }
+      if (biomeParticlesMesh.instanceColor) {
+        biomeParticlesMesh.instanceColor.needsUpdate = true;
+      }
+      lastBiomeParticlePoints = ambientPoints.biomeParticles;
+    }
+    for (let i = 0; i < biomeParticleCount; i++) {
+      const point = activeBiomeParticles[i];
+      if (!point) {
+        biomeParticlesMesh.setMatrixAt(i, hiddenMatrix);
+        continue;
+      }
+      const phase = elapsed * point.speed + point.phase;
+      let rise = Math.sin(phase * 1.3) * point.lift * 0.18;
+      if (point.style === 'embers' || point.style === 'bubbles') {
+        rise = (phase % 1) * (point.lift + 0.35);
+      } else if (point.style === 'spirits' || point.style === 'void') {
+        rise = Math.sin(phase) * point.lift * 0.55;
+      }
+      const driftScale = point.style === 'dust' || point.style === 'petals' ? 1.6 : 1;
+      dummy.position.set(
+        point.x + Math.sin(phase * 0.72) * point.drift * driftScale,
+        point.y + rise,
+        point.z + Math.cos(phase * 0.81) * point.drift * driftScale,
+      );
+      const pulse = point.style === 'sparks' || point.style === 'void'
+        ? 0.72 + (Math.sin(phase * 2.4) + 1) * 0.2
+        : 0.88 + Math.sin(phase * 1.2) * 0.12;
+      dummy.scale.setScalar(point.scale * pulse);
+      dummy.rotation.set(phase * 0.7, phase, phase * 0.4);
+      dummy.updateMatrix();
+      biomeParticlesMesh.setMatrixAt(i, dummy.matrix);
+    }
+    biomeParticlesMesh.instanceMatrix.needsUpdate = true;
 
     // Rain & storm streaks
     const isRaining = weather === 'rain' || weather === 'storm';
@@ -526,6 +590,8 @@ export function createWorldAtmosphere(sunDir: THREE.Vector3): WorldAtmosphereRig
     fallingLeafMat.dispose();
     beachDustMesh.geometry.dispose();
     beachDustMat.dispose();
+    biomeParticlesMesh.geometry.dispose();
+    biomeParticleMat.dispose();
     rainMesh.geometry.dispose();
     rainMat.dispose();
     seasonalFlakeMesh.geometry.dispose();
@@ -544,6 +610,7 @@ export function createWorldAtmosphere(sunDir: THREE.Vector3): WorldAtmosphereRig
     firefliesMesh,
     fallingLeavesMesh,
     beachDustMesh,
+    biomeParticlesMesh,
     rainMesh,
     seasonalFlakeMesh,
     update,

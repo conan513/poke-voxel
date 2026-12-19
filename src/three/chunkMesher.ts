@@ -6,11 +6,21 @@ import {
   CHUNK_SIZE,
   WATER_LEVEL,
   WORLD_HEIGHT,
+  getBiomeFamily,
   getBiomeAt,
   getTerrainHeight,
+  getSurfaceDecoration,
+  getBiomeStructureBlocksInBounds,
+  getTreeCanopyRadius,
+  getTreeHeight,
   hash2D,
   isTreeRootAt,
 } from '../world/terrain';
+import {
+  BIOME_DETAILS,
+  getBiomeVisualProfile,
+  type BiomeDetailStyle,
+} from '../world/biomeVisuals';
 
 function tileUv(tileIndex: number): [number, number, number, number] {
   const col = tileIndex % ATLAS_COLS;
@@ -65,14 +75,6 @@ export function computeVertexAo(side1: boolean, side2: boolean, corner: boolean)
   const occ = side1 && side2 ? 3 : (side1 ? 1 : 0) + (side2 ? 1 : 0) + (corner ? 1 : 0);
   return AO_CURVE[3 - occ];
 }
-
-const BIOME_FOLIAGE_TINT: Record<BiomeId, [number, number, number]> = {
-  plains: [0.13, 0.4, 0.06],
-  meadow: [0.11, 0.43, 0.08],
-  forest: [0.07, 0.28, 0.05],
-  beach: [0.18, 0.44, 0.08],
-  highlands: [0.13, 0.31, 0.07],
-};
 
 function blockMicroJitter(wx: number, wy: number, wz: number): number {
   const h = Math.sin(wx * 12.9898 + wy * 78.233 + wz * 37.719) * 43758.5453;
@@ -130,7 +132,13 @@ export function getCachedBaseVoxels(cx: number, cz: number, seed: number): Uint8
 
   const colHeights = new Int16Array(COL_DIM * COL_DIM);
   const colBiomes: BiomeId[] = new Array(COL_DIM * COL_DIM);
-  const treeRoots: Array<{ wx: number; wz: number; th: number }> = [];
+  const treeRoots: Array<{
+    wx: number;
+    wz: number;
+    th: number;
+    height: number;
+    style: ReturnType<typeof getBiomeVisualProfile>['tree']['style'];
+  }> = [];
 
   for (let gx = 0; gx < COL_DIM; gx++) {
     const wx = x0 - COL_PAD + gx;
@@ -142,7 +150,14 @@ export function getCachedBaseVoxels(cx: number, cz: number, seed: number): Uint8
       colHeights[idx] = h;
       colBiomes[idx] = biome;
       if (isTreeRootAt(wx, wz, seed)) {
-        treeRoots.push({ wx, wz, th: h });
+        const family = getBiomeFamily(biome);
+        treeRoots.push({
+          wx,
+          wz,
+          th: h,
+          height: getTreeHeight(wx, wz, seed),
+          style: getBiomeVisualProfile(family).tree.style,
+        });
       }
     }
   }
@@ -157,19 +172,21 @@ export function getCachedBaseVoxels(cx: number, cz: number, seed: number): Uint8
       const cIdx = gx * COL_DIM + gz;
       const h = colHeights[cIdx];
       const biome = colBiomes[cIdx];
+      const family = getBiomeFamily(biome);
       const baseOffset = px * GRID_STRIDE_X + pz * GRID_STRIDE_Z;
 
       vox[baseOffset] = 3; // y=0 bedrock
-      const stoneTop = biome === 'highlands' ? h : Math.max(1, h - 3);
+      const stoneTop = ['highlands', 'badlands', 'volcanic'].includes(family) ? h : Math.max(1, h - 3);
       for (let wy = 1; wy < stoneTop; wy++) {
         vox[baseOffset + wy] = 3;
       }
-      const subBlock: BlockId = h <= WATER_LEVEL + 1 || biome === 'beach' ? 4 : 2;
+      const sandy = family === 'beach' || family === 'desert';
+      const subBlock: BlockId = h <= WATER_LEVEL + 1 || sandy ? 4 : 2;
       for (let wy = Math.max(1, stoneTop); wy < h; wy++) {
         vox[baseOffset + wy] = subBlock;
       }
 
-      if (h < WATER_LEVEL || h <= WATER_LEVEL + 1 || biome === 'beach') {
+      if (h < WATER_LEVEL || h <= WATER_LEVEL + 1 || sandy) {
         vox[baseOffset + h] = 4;
       } else if (h >= 21) {
         vox[baseOffset + h] = 3;
@@ -181,14 +198,7 @@ export function getCachedBaseVoxels(cx: number, cz: number, seed: number): Uint8
         vox[baseOffset + wy] = 5;
       }
 
-      // Decor at h + 1
-      if (h > WATER_LEVEL + 1 && h < 21 && h + 1 < WORLD_HEIGHT && Math.hypot(wx, wz) > 6) {
-        const decorRoll = hash2D(wx, wz, seed + 444);
-        if (biome === 'meadow' && decorRoll < 0.08) vox[baseOffset + h + 1] = 11;
-        else if ((biome === 'plains' || biome === 'forest' || biome === 'meadow') && decorRoll > 0.86) {
-          vox[baseOffset + h + 1] = 10;
-        }
-      }
+      if (h + 1 < WORLD_HEIGHT) vox[baseOffset + h + 1] = getSurfaceDecoration(wx, wz, h, seed);
     }
   }
 
@@ -208,22 +218,22 @@ export function getCachedBaseVoxels(cx: number, cz: number, seed: number): Uint8
 
         if (dx === 0 && dz === 0) {
           const yStart = Math.max(h + 1, WATER_LEVEL + 1);
-          const yEnd = Math.min(WORLD_HEIGHT - 1, t.th + 5);
+          const yEnd = Math.min(WORLD_HEIGHT - 1, t.th + t.height);
           for (let wy = yStart; wy <= yEnd; wy++) {
             const cur = vox[baseOffset + wy];
             if (cur === 0 || cur >= 10) vox[baseOffset + wy] = 6;
           }
         }
 
-        for (let dy = -1; dy <= 2; dy++) {
-          const wy = t.th + 5 + dy;
+        for (let layer = -1; layer <= 2; layer++) {
+          const wy = t.th + t.height + layer;
           if (wy <= h || wy <= WATER_LEVEL || wy >= WORLD_HEIGHT) continue;
-          const rad = dy === 2 ? 1 : 2;
+          const rad = getTreeCanopyRadius(t.style, layer);
           if (
             Math.abs(dx) <= rad &&
             Math.abs(dz) <= rad &&
-            !(Math.abs(dx) === rad && Math.abs(dz) === rad && dy >= 1) &&
-            !(dx === 0 && dz === 0 && wy <= t.th + 5)
+            !(Math.abs(dx) === rad && Math.abs(dz) === rad && layer >= 1) &&
+            !(dx === 0 && dz === 0 && wy <= t.th + t.height)
           ) {
             const cur = vox[baseOffset + wy];
             if (cur === 0 || cur >= 10) vox[baseOffset + wy] = 7;
@@ -233,7 +243,24 @@ export function getCachedBaseVoxels(cx: number, cz: number, seed: number): Uint8
     }
   }
 
-  // 3. Apply Starter Healing Altar Shrine if chunk overlaps (-2..2, -10..-6)
+  // 3. Stamp generated landmarks after trees so their blocks remain intact.
+  for (const block of getBiomeStructureBlocksInBounds(
+    x0 - PAD,
+    x0 + CHUNK_SIZE,
+    z0 - PAD,
+    z0 + CHUNK_SIZE,
+    seed,
+  )) {
+    if (block.y < 0 || block.y >= WORLD_HEIGHT) continue;
+    const px = block.x - (x0 - PAD);
+    const pz = block.z - (z0 - PAD);
+    if (px < 0 || px >= GRID_DIM || pz < 0 || pz >= GRID_DIM) continue;
+    const heightIndex = (px + COL_PAD - PAD) * COL_DIM + pz + COL_PAD - PAD;
+    if (block.y <= colHeights[heightIndex]) continue;
+    vox[voxelIndex(px, block.y, pz)] = block.block;
+  }
+
+  // 4. Apply Starter Healing Altar Shrine if chunk overlaps (-2..2, -10..-6)
   if (x0 + GRID_DIM - 1 >= -2 && x0 - PAD <= 2 && z0 + GRID_DIM - 1 >= -10 && z0 - PAD <= -6) {
     for (let px = 0; px < GRID_DIM; px++) {
       const wx = x0 - PAD + px;
@@ -297,6 +324,139 @@ function pushQuadTinted(
     buf.idx.push(base + 1, base + 2, base + 3, base + 1, base + 3, base);
   } else {
     buf.idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  }
+}
+
+function pushPlantBox(
+  buf: MeshBuffers,
+  minX: number,
+  minY: number,
+  minZ: number,
+  maxX: number,
+  maxY: number,
+  maxZ: number,
+  tile: number,
+  tint: [number, number, number],
+) {
+  const shades: [number, number, number, number] = [0.76, 0.76, 0.76, 0.76];
+  pushQuadTinted(buf, [[minX, maxY, maxZ], [maxX, maxY, maxZ], [maxX, maxY, minZ], [minX, maxY, minZ]], [0, 1, 0], tile, [1, 1, 1, 1], tint);
+  pushQuadTinted(buf, [[minX, minY, minZ], [maxX, minY, minZ], [maxX, minY, maxZ], [minX, minY, maxZ]], [0, -1, 0], tile, shades, tint);
+  pushQuadTinted(buf, [[minX, minY, maxZ], [maxX, minY, maxZ], [maxX, maxY, maxZ], [minX, maxY, maxZ]], [0, 0, 1], tile, shades, tint);
+  pushQuadTinted(buf, [[maxX, minY, minZ], [minX, minY, minZ], [minX, maxY, minZ], [maxX, maxY, minZ]], [0, 0, -1], tile, shades, tint);
+  pushQuadTinted(buf, [[maxX, minY, maxZ], [maxX, minY, minZ], [maxX, maxY, minZ], [maxX, maxY, maxZ]], [1, 0, 0], tile, shades, tint);
+  pushQuadTinted(buf, [[minX, minY, minZ], [minX, minY, maxZ], [minX, maxY, maxZ], [minX, maxY, minZ]], [-1, 0, 0], tile, shades, tint);
+}
+
+function pushCrossPlant(
+  buf: MeshBuffers,
+  x: number,
+  y: number,
+  z: number,
+  width: number,
+  height: number,
+  tile: number,
+  tint: [number, number, number],
+  lean: number,
+) {
+  const low = 0.5 - width / 2;
+  const high = 0.5 + width / 2;
+  const topLow = 0.5 - width * 0.38 + lean;
+  const topHigh = 0.5 + width * 0.38 + lean;
+  const top = y + height;
+  const shades: [number, number, number, number] = [0.74, 0.74, 1.05, 1.05];
+  pushQuadTinted(
+    buf,
+    [
+      [x + low, y, z + low],
+      [x + high, y, z + high],
+      [x + topHigh, top, z + topHigh],
+      [x + topLow, top, z + topLow],
+    ],
+    [0.7, 0.25, -0.7],
+    tile,
+    shades,
+    tint,
+  );
+  pushQuadTinted(
+    buf,
+    [
+      [x + high, y, z + low],
+      [x + low, y, z + high],
+      [x + topLow, top, z + topHigh],
+      [x + topHigh, top, z + topLow],
+    ],
+    [-0.7, 0.25, -0.7],
+    tile,
+    shades,
+    tint,
+  );
+}
+
+function pushBiomeDetail(
+  opaque: MeshBuffers,
+  cutout: MeshBuffers,
+  style: BiomeDetailStyle,
+  x: number,
+  y: number,
+  z: number,
+  tint: [number, number, number],
+  variation: number,
+) {
+  const lean = (variation - 0.5) * 0.18;
+  switch (style) {
+    case 'fern':
+      for (let frond = 0; frond < 5; frond++) {
+        const offset = (frond % 2) * 0.34;
+        pushCrossPlant(cutout, x + offset, y + frond * 0.08, z + (frond % 3) * 0.18, 0.42, 0.58 + (frond % 2) * 0.16, TILE.LEAVES, tint, lean);
+      }
+      break;
+    case 'shrub':
+      for (let cluster = 0; cluster < 4; cluster++) {
+        pushCrossPlant(cutout, x + (cluster % 2) * 0.32, y, z + Math.floor(cluster / 2) * 0.32, 0.58, 0.5 + variation * 0.34, TILE.LEAVES, tint, lean);
+      }
+      break;
+    case 'lily':
+      pushPlantBox(opaque, x + 0.12, y, z + 0.12, x + 0.88, y + 0.08, z + 0.88, TILE.LEAVES, tint);
+      pushPlantBox(opaque, x + 0.42, y + 0.08, z + 0.42, x + 0.58, y + 0.2, z + 0.58, TILE.TALL_GRASS, tint);
+      break;
+    case 'coral': {
+      const coralTint: [number, number, number] = variation < 0.5
+        ? [1.22, 0.56, 0.68]
+        : [0.62, 1.08, 1.18];
+      pushPlantBox(opaque, x + 0.4, y, z + 0.4, x + 0.6, y + 0.72, z + 0.6, TILE.STONE, coralTint);
+      pushPlantBox(opaque, x + 0.12, y + 0.34, z + 0.42, x + 0.88, y + 0.5, z + 0.58, TILE.STONE, coralTint);
+      pushPlantBox(opaque, x + 0.42, y + 0.56, z + 0.12, x + 0.58, y + 0.72, z + 0.88, TILE.STONE, coralTint);
+      break;
+    }
+    case 'mushroom':
+      pushCrossPlant(cutout, x + 0.08, y, z + 0.08, 0.22, 0.48, TILE.TALL_GRASS, tint, 0);
+      pushPlantBox(opaque, x + 0.02, y + 0.42, z + 0.02, x + 0.48, y + 0.58, z + 0.48, TILE.APRICORN_BLOSSOM, [1.12, 0.58, 1.18]);
+      pushCrossPlant(cutout, x + 0.52, y, z + 0.5, 0.18, 0.36, TILE.TALL_GRASS, tint, 0);
+      pushPlantBox(opaque, x + 0.48, y + 0.31, z + 0.46, x + 0.88, y + 0.45, z + 0.86, TILE.APRICORN_BLOSSOM, [1.12, 0.58, 1.18]);
+      break;
+    case 'boulder':
+      pushPlantBox(opaque, x + 0.08, y, z + 0.14, x + 0.74, y + 0.48, z + 0.82, TILE.STONE, [0.78, 0.82, 0.84]);
+      pushPlantBox(opaque, x + 0.36, y + 0.35, z + 0.24, x + 0.94, y + 0.72, z + 0.78, TILE.COBBLE, [0.92, 0.94, 0.96]);
+      break;
+    case 'crystal':
+      pushPlantBox(opaque, x + 0.39, y, z + 0.39, x + 0.61, y + 0.94, z + 0.61, TILE.STONE, [0.58, 0.82, 1.28]);
+      pushPlantBox(opaque, x + 0.12, y, z + 0.2, x + 0.34, y + 0.58 + variation * 0.22, z + 0.42, TILE.STONE, [0.8, 0.58, 1.24]);
+      pushPlantBox(opaque, x + 0.68, y, z + 0.58, x + 0.88, y + 0.48 + variation * 0.2, z + 0.8, TILE.STONE, [0.5, 1.1, 1.2]);
+      break;
+    case 'deadwood':
+      pushPlantBox(opaque, x + 0.12, y + 0.28, z + 0.42, x + 0.88, y + 0.42, z + 0.58, TILE.LOG_SIDE, [0.68, 0.48, 0.3]);
+      pushPlantBox(opaque, x + 0.34, y, z + 0.44, x + 0.5, y + 0.72, z + 0.6, TILE.LOG_SIDE, [0.72, 0.5, 0.32]);
+      break;
+    case 'flowers':
+      for (let flower = 0; flower < 3; flower++) {
+        pushCrossPlant(cutout, x + flower * 0.22, y, z + (flower % 2) * 0.25, 0.42, 0.48 + variation * 0.34, TILE.APRICORN_BLOSSOM, [1.08, 0.84, 1.12], lean);
+      }
+      break;
+    case 'reed':
+      for (let stem = 0; stem < 4; stem++) {
+        pushCrossPlant(cutout, x + (stem % 2) * 0.34, y, z + Math.floor(stem / 2) * 0.3, 0.18, 0.72 + variation * 0.42, TILE.TALL_GRASS, tint, lean);
+      }
+      break;
   }
 }
 
@@ -372,7 +532,8 @@ export function buildChunkGeometry(
       const pz = lz + PAD;
       const wz = z0 + lz;
       const biome = getBiomeAt(wx, wz, seed);
-      const foliageTint = BIOME_FOLIAGE_TINT[biome];
+      const family = getBiomeFamily(biome);
+      const profile = getBiomeVisualProfile(family);
       const colBase = px * GRID_STRIDE_X + pz * GRID_STRIDE_Z;
 
       for (let wy = 1; wy < WORLD_HEIGHT; wy++) {
@@ -381,50 +542,133 @@ export function buildChunkGeometry(
 
         const jitter = blockMicroJitter(wx, wy, wz);
 
-        // Crossed plant quads for tall grass & Apricorn blossoms (with vertical self-shadowing)
+        // Family-specific ground plants share deterministic placement but use distinct forms.
         if (id === 10 || id === 11) {
-          const tile = getBlockFaceTile(id, 'side');
-          const tint: [number, number, number] =
-            id === 10
-              ? [foliageTint[0] * jitter, foliageTint[1] * jitter, foliageTint[2] * jitter]
-              : [jitter, jitter, jitter];
-          pushQuadTinted(
-            cutout,
-            [
-              [wx + 0.14, wy, wz + 0.14],
-              [wx + 0.86, wy, wz + 0.86],
-              [wx + 0.86, wy + 0.92, wz + 0.86],
-              [wx + 0.14, wy + 0.92, wz + 0.14],
-            ],
-            [0.7, 0.25, -0.7],
-            tile,
-            [0.74, 0.74, 1.05, 1.05],
-            tint,
-          );
-          pushQuadTinted(
-            cutout,
-            [
-              [wx + 0.86, wy, wz + 0.14],
-              [wx + 0.14, wy, wz + 0.86],
-              [wx + 0.14, wy + 0.92, wz + 0.86],
-              [wx + 0.86, wy + 0.92, wz + 0.14],
-            ],
-            [-0.7, 0.25, -0.7],
-            tile,
-            [0.72, 0.72, 1.02, 1.02],
-            tint,
-          );
+          const plantHash = hash2D(wx, wz, seed + 731);
+          const { style } = profile.plants;
+          const isFlower = id === 11;
+          const tint: [number, number, number] = isFlower
+            ? [jitter, jitter, jitter]
+            : [
+              profile.foliageTint[0] * jitter * 0.42,
+              profile.foliageTint[1] * jitter * 0.42,
+              profile.foliageTint[2] * jitter * 0.42,
+              ];
+
+          if (style === 'cactus' || style === 'deadwood') {
+            const tile = style === 'cactus' ? TILE.STONE : TILE.LOG_SIDE;
+            const plantTint = style === 'cactus'
+              ? [0.55 * jitter, 1.06 * jitter, 0.5 * jitter] as [number, number, number]
+              : [0.68 * jitter, 0.49 * jitter, 0.29 * jitter] as [number, number, number];
+            const stemHeight = isFlower ? 0.52 : 0.8 + plantHash * 0.45;
+            const stemWidth = style === 'cactus' ? 0.27 : 0.12;
+            pushPlantBox(
+              opaque,
+              wx + 0.5 - stemWidth / 2,
+              wy,
+              wz + 0.5 - stemWidth / 2,
+              wx + 0.5 + stemWidth / 2,
+              wy + stemHeight,
+              wz + 0.5 + stemWidth / 2,
+              tile,
+              plantTint,
+            );
+            if (style === 'cactus' && !isFlower) {
+              const armY = wy + 0.35 + plantHash * 0.2;
+              pushPlantBox(opaque, wx + 0.2, armY, wz + 0.39, wx + 0.39, armY + 0.14, wz + 0.61, tile, plantTint);
+              pushPlantBox(opaque, wx + 0.2, armY, wz + 0.39, wx + 0.34, armY + 0.42, wz + 0.61, tile, plantTint);
+            } else if (style === 'deadwood' && !isFlower) {
+              pushPlantBox(
+                opaque,
+                wx + 0.2,
+                wy + 0.45,
+                wz + 0.43,
+                wx + 0.8,
+                wy + 0.55,
+                wz + 0.57,
+                tile,
+                plantTint,
+              );
+            }
+            continue;
+          }
+
+          const plantHeight = isFlower
+            ? 0.58 + plantHash * (style === 'mushroom' ? 0.28 : 0.55)
+            : 0.34 + plantHash * (style === 'reed' ? 0.92 : 0.58);
+          const plantTile = isFlower || style === 'mushroom'
+            ? TILE.APRICORN_BLOSSOM
+            : getBlockFaceTile(id, 'side');
+
+          if (style === 'crystal') {
+            const crystalTint = isFlower
+              ? [0.8, 0.72, 1.2] as [number, number, number]
+              : [0.55, 0.92, 1.25] as [number, number, number];
+            pushPlantBox(
+              opaque,
+              wx + 0.35,
+              wy,
+              wz + 0.35,
+              wx + 0.65,
+              wy + plantHeight,
+              wz + 0.65,
+              TILE.STONE,
+              crystalTint,
+            );
+          } else if (style === 'mushroom' && isFlower) {
+            pushCrossPlant(cutout, wx, wy, wz, 0.18, plantHeight * 0.55, TILE.TALL_GRASS, tint, 0);
+            pushCrossPlant(cutout, wx, wy + plantHeight * 0.48, wz, 0.72, plantHeight * 0.52, plantTile, tint, 0);
+          } else if (style === 'reed') {
+            const stemCount = isFlower ? 1 : 3;
+            for (let stem = 0; stem < stemCount; stem++) {
+              const stemX = stemCount === 1 ? 0 : (stem - 1) * 0.25;
+              const stemHeight = plantHeight * (0.62 + plantHash * 0.38 + stem * 0.08);
+              pushCrossPlant(
+                cutout,
+                wx + stemX,
+                wy,
+                wz + (stemCount === 1 ? 0 : (stem % 2) * 0.18),
+                isFlower ? 0.5 : 0.2,
+                stemHeight,
+                plantTile,
+                tint,
+                (plantHash - 0.5) * 0.12,
+              );
+            }
+          } else {
+            pushCrossPlant(
+              cutout,
+              wx,
+              wy,
+              wz,
+              style === 'flower' && !isFlower ? 0.58 : 0.74,
+              plantHeight,
+              plantTile,
+              tint,
+              (plantHash - 0.5) * 0.12,
+            );
+          }
           continue;
         }
 
         const targetBuf = id === 5 ? water : id === 7 ? cutout : opaque;
         const topY = id === 5 ? wy + 0.88 : wy + 1;
         const neutralTint: [number, number, number] = [jitter, jitter, jitter];
-        const grassTopTint: [number, number, number] =
+        const foliageTint: [number, number, number] = [
+          profile.foliageTint[0] * jitter * 0.4,
+          profile.foliageTint[1] * jitter * 0.4,
+          profile.foliageTint[2] * jitter * 0.4,
+        ];
+        const surfaceTint: [number, number, number] = [
+          profile.surfaceTint[0] * jitter * 0.24,
+          profile.surfaceTint[1] * jitter * 0.24,
+          profile.surfaceTint[2] * jitter * 0.24,
+        ];
+        const leafTint: [number, number, number] =
           id === 1 || id === 7
-            ? [foliageTint[0] * jitter, foliageTint[1] * jitter, foliageTint[2] * jitter]
+            ? foliageTint
             : neutralTint;
-        const leafSideTint: [number, number, number] = id === 7 ? grassTopTint : neutralTint;
+        const leafSideTint: [number, number, number] = id === 7 ? leafTint : neutralTint;
 
         const shouldDrawFace = (npx: number, ny: number, npz: number): boolean => {
           const nb = getLocal(npx, ny, npz);
@@ -455,7 +699,7 @@ export function buildChunkGeometry(
             [0, 1, 0],
             getBlockFaceTile(id, 'top'),
             ao,
-            grassTopTint,
+            id === 1 || id === 3 || id === 4 || id === 5 ? surfaceTint : neutralTint,
             ao,
           );
         }
@@ -584,6 +828,35 @@ export function buildChunkGeometry(
             ao,
           );
         }
+      }
+
+      const detail = BIOME_DETAILS[family];
+      const detailHash = hash2D(wx, wz, seed + 8707);
+      if (detailHash < detail.density && Math.hypot(wx, wz) > 80) {
+        const height = getTerrainHeight(wx, wz, seed);
+        let detailY = height + 1;
+        if (detail.style === 'lily') {
+          if ((family !== 'river' && family !== 'swamp') || height > WATER_LEVEL) continue;
+          detailY = WATER_LEVEL + 0.88;
+        } else if (detail.style === 'coral') {
+          if (family !== 'ocean' || height >= WATER_LEVEL - 1) continue;
+        } else if (height <= WATER_LEVEL + 1 || height >= WORLD_HEIGHT - 2) {
+          continue;
+        }
+        pushBiomeDetail(
+          opaque,
+          cutout,
+          detail.style,
+          wx,
+          detailY,
+          wz,
+          [
+            profile.foliageTint[0] * 0.72,
+            profile.foliageTint[1] * 0.72,
+            profile.foliageTint[2] * 0.72,
+          ],
+          detailHash,
+        );
       }
     }
   }

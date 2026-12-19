@@ -32,6 +32,7 @@ import type {
 } from '../game/types';
 import type { HudSnapshot } from '../three/voxelWorldEngine';
 import { getBallItemIconUrl } from '../three/cobblemonAssets';
+import { BARE_BONES_TEXTURES } from '../assets/bareBonesTextures';
 import {
   SEASON_LABELS_HU,
   SEASONS_ORDER,
@@ -42,7 +43,8 @@ import {
 export interface HotbarSlot {
   id: 'poke_ball' | 'great_ball' | 'ultra_ball' | 'grass_block' | 'stone_block' | 'wood_block';
   labelHu: string;
-  shortColor: string;
+  iconUrl?: string;
+  shortColor?: string;
   isBall: boolean;
 }
 
@@ -50,9 +52,9 @@ export const HOTBAR_SLOTS: HotbarSlot[] = [
   { id: 'poke_ball', labelHu: 'Pokélabda', shortColor: '#ef4444', isBall: true },
   { id: 'great_ball', labelHu: 'Nagy Labda', shortColor: '#3b82f6', isBall: true },
   { id: 'ultra_ball', labelHu: 'Ultra Labda', shortColor: '#f59e0b', isBall: true },
-  { id: 'grass_block', labelHu: 'Fűblokk', shortColor: '#5ea142', isBall: false },
-  { id: 'stone_block', labelHu: 'Kőblokk', shortColor: '#858d99', isBall: false },
-  { id: 'wood_block', labelHu: 'Tölgyfa', shortColor: '#66462b', isBall: false },
+  { id: 'grass_block', labelHu: 'Fűblokk', iconUrl: BARE_BONES_TEXTURES.hotbarGrass, isBall: false },
+  { id: 'stone_block', labelHu: 'Kőblokk', iconUrl: BARE_BONES_TEXTURES.hotbarStone, isBall: false },
+  { id: 'wood_block', labelHu: 'Tölgyfa', iconUrl: BARE_BONES_TEXTURES.hotbarWood, isBall: false },
 ];
 
 const TIME_PRESETS: Array<{ phase: TimeOfDayPhase; label: string; minutes: number }> = [
@@ -475,7 +477,7 @@ export const GameHud: React.FC<GameHudProps> = ({
           {HOTBAR_SLOTS.map((slot, idx) => {
             const count = bag[slot.id] ?? 0;
             const active = selectedHotbar === idx;
-            const iconUrl = slot.isBall ? getBallItemIconUrl(slot.id as 'poke_ball') : '';
+            const iconUrl = slot.isBall ? getBallItemIconUrl(slot.id as 'poke_ball') : slot.iconUrl;
             return (
               <button
                 key={slot.id}
@@ -492,7 +494,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                   <span className="text-[10px] font-mono-num text-slate-400">{idx + 1}</span>
                   <span className="text-[10px] font-mono-num font-bold text-amber-300">{count}</span>
                 </div>
-                {slot.isBall && iconUrl ? (
+                {iconUrl ? (
                   <img
                     src={iconUrl}
                     alt={slot.labelHu}
@@ -502,7 +504,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                 ) : (
                   <div
                     className="w-5 h-5 sm:w-6 sm:h-6 rounded-sm border border-white/15 shadow-inner"
-                    style={{ backgroundColor: slot.shortColor }}
+                    style={{ backgroundColor: slot.shortColor ?? '#ffffff' }}
                   />
                 )}
                 <span className="text-[9px] sm:text-[10px] text-slate-200 truncate w-full text-center leading-tight">

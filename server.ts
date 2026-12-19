@@ -11,9 +11,17 @@ import type {
   RemotePlayerState,
   ServerToClientMessage,
   WildSpawnEntity,
+  WildWorldPosition,
   WorldEnvironmentState,
 } from './src/game/types.ts';
+import { SPECIES_ASSETS } from './src/data/speciesAssets.ts';
 import { DEFAULT_ENVIRONMENT, advanceEnvironmentState } from './src/world/environment.ts';
+import {
+  loadOrCreateWorld,
+  saveWorld,
+  WORLD_SAVE_VERSION,
+  type SavedWorld,
+} from './server/worldStorage.ts';
 import {
   WORLD_SEED,
   blockKey,
@@ -27,6 +35,10 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const isProd = process.env.NODE_ENV === 'production';
+const worldSavePath = path.resolve(
+  __dirname,
+  process.env.WORLD_SAVE_PATH || path.join('worlds', 'default.json'),
+);
 
 interface ClientSession {
   id: string;
@@ -35,9 +47,19 @@ interface ClientSession {
   pvpPendingPokemon?: PokemonInstance;
 }
 
+interface WildMotionState {
+  originX: number;
+  originZ: number;
+  targetX: number;
+  targetZ: number;
+  wanderTimer: number;
+  flightPhase: number;
+}
+
 const clients = new Map<string, ClientSession>();
 const blockOverrides = new Map<string, { x: number; y: number; z: number; block: BlockId }>();
 const wildSpawns = new Map<string, WildSpawnEntity>();
+const wildMotion = new Map<string, WildMotionState>();
 const chatHistory: ChatMessage[] = [
   {
     id: 'sys_welcome',
@@ -52,6 +74,103 @@ const chatHistory: ChatMessage[] = [
 let nextPlayerSeq = 1;
 let nextWildSeq = 1;
 let worldEnvironment: WorldEnvironmentState = { ...DEFAULT_ENVIRONMENT };
+let worldSeed = WORLD_SEED;
+let worldSaveQueue: Promise<void> = Promise.resolve();
+let worldSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+function createWorldSnapshot(): SavedWorld {
+  return {
+    version: WORLD_SAVE_VERSION,
+    seed: worldSeed,
+    blocks: Array.from(blockOverrides.values()),
+    wildSpawns: Array.from(wildSpawns.values(), (wild) => ({ ...wild, inBattleWith: null })),
+    chatHistory: [...chatHistory],
+    environment: { ...worldEnvironment },
+    nextWildSeq,
+  };
+}
+
+function queueWorldSave(): Promise<void> {
+  const snapshot = createWorldSnapshot();
+  const saveAttempt = worldSaveQueue.then(() => saveWorld(worldSavePath, snapshot));
+  worldSaveQueue = saveAttempt.then(() => undefined, () => undefined);
+  return saveAttempt;
+}
+
+function scheduleWorldSave() {
+  if (worldSaveTimer !== null) clearTimeout(worldSaveTimer);
+  worldSaveTimer = setTimeout(() => {
+    worldSaveTimer = null;
+    void queueWorldSave().catch((error: unknown) => {
+      console.error(`Failed to save world at ${worldSavePath}:`, error);
+    });
+  }, 500);
+}
+
+function applyWorldSave(world: SavedWorld) {
+  worldSeed = world.seed;
+  blockOverrides.clear();
+  for (const block of world.blocks) {
+    blockOverrides.set(blockKey(block.x, block.y, block.z), block);
+  }
+  wildSpawns.clear();
+  wildMotion.clear();
+  for (const wild of world.wildSpawns) {
+    const restoredWild = { ...wild, inBattleWith: null };
+    wildSpawns.set(restoredWild.id, restoredWild);
+    trackWildMotion(restoredWild);
+  }
+  chatHistory.splice(0, chatHistory.length, ...world.chatHistory);
+  worldEnvironment = { ...world.environment };
+  nextWildSeq = world.nextWildSeq;
+}
+
+function registerShutdownHandlers(
+  server: http.Server,
+  wss: WebSocketServer,
+  intervals: Array<ReturnType<typeof setInterval>>,
+) {
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    for (const interval of intervals) clearInterval(interval);
+    if (worldSaveTimer !== null) {
+      clearTimeout(worldSaveTimer);
+      worldSaveTimer = null;
+    }
+    for (const client of clients.values()) {
+      client.ws.close(1001, 'Server shutting down');
+    }
+    wss.close();
+    server.close((error) => {
+      if (error) {
+        console.error(`Error closing server after ${signal}:`, error);
+        process.exitCode = 1;
+      }
+    });
+    void queueWorldSave()
+      .then(() => console.log(`Saved world to ${worldSavePath} before shutdown.`))
+      .catch((error: unknown) => {
+        console.error(`Could not save world to ${worldSavePath} before shutdown:`, error);
+        process.exitCode = 1;
+      });
+  };
+
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+}
+
+function trackWildMotion(wild: WildSpawnEntity) {
+  wildMotion.set(wild.id, {
+    originX: wild.x,
+    originZ: wild.z,
+    targetX: wild.x,
+    targetZ: wild.z,
+    wanderTimer: Math.random() * 3,
+    flightPhase: Math.random() * Math.PI * 2,
+  });
+}
 
 function pickWeightedSpecies(biome: ReturnType<typeof getBiomeAt>) {
   const pool = getWildPoolForBiome(biome);
@@ -71,8 +190,8 @@ function spawnWildNear(cx: number, cz: number, fixedSlug?: string): WildSpawnEnt
   const z = Math.round(cz + Math.sin(angle) * dist) + 0.5;
   const bx = Math.floor(x);
   const bz = Math.floor(z);
-  const y = getTerrainHeight(bx, bz, WORLD_SEED) + 1;
-  const biome = getBiomeAt(bx, bz, WORLD_SEED);
+  const y = getTerrainHeight(bx, bz, worldSeed) + 1;
+  const biome = getBiomeAt(bx, bz, worldSeed);
   const picked = pickWeightedSpecies(biome);
   const slug = fixedSlug ?? picked.slug;
   const level =
@@ -90,11 +209,12 @@ function spawnWildNear(cx: number, cz: number, fixedSlug?: string): WildSpawnEnt
     inBattleWith: null,
   };
   wildSpawns.set(entity.id, entity);
+  trackWildMotion(entity);
   return entity;
 }
 
 function ensureInitialWildSpawns() {
-  if (wildSpawns.size >= 10) return;
+  if (wildSpawns.size > 0) return;
   const starterMeadowSpawns: Array<{ slug: string; x: number; z: number; level: number }> = [
     { slug: 'pikachu', x: -5.5, z: -4.5, level: 4 },
     { slug: 'pidgey', x: 5.5, z: -2.5, level: 3 },
@@ -107,8 +227,8 @@ function ensureInitialWildSpawns() {
   ];
   for (const s of starterMeadowSpawns) {
     const id = `wild_${nextWildSeq++}`;
-    const y = getTerrainHeight(Math.floor(s.x), Math.floor(s.z), WORLD_SEED) + 1;
-    wildSpawns.set(id, {
+    const y = getTerrainHeight(Math.floor(s.x), Math.floor(s.z), worldSeed) + 1;
+    const spawn: WildSpawnEntity = {
       id,
       speciesSlug: s.slug,
       level: s.level,
@@ -118,7 +238,9 @@ function ensureInitialWildSpawns() {
       z: s.z,
       yaw: Math.random() * Math.PI * 2,
       inBattleWith: null,
-    });
+    };
+    wildSpawns.set(id, spawn);
+    trackWildMotion(spawn);
   }
   while (wildSpawns.size < 14) {
     spawnWildNear(0, 0);
@@ -147,6 +269,7 @@ function maintainWildPopulation() {
     .filter((p): p is RemotePlayerState => Boolean(p));
 
   const targetCount = Math.min(28, Math.max(14, activePlayers.length * 8 + 10));
+  let changed = false;
 
   // Despawn wilds very far from all players (except starter clearing)
   if (activePlayers.length > 0) {
@@ -156,11 +279,12 @@ function maintainWildPopulation() {
       const nearAny = activePlayers.some((p) => Math.hypot(p.x - w.x, p.z - w.z) < 55);
       if (!nearOrigin && !nearAny) {
         wildSpawns.delete(id);
+        wildMotion.delete(id);
+        changed = true;
       }
     }
   }
 
-  let changed = false;
   while (wildSpawns.size < targetCount) {
     const anchor =
       activePlayers.length > 0
@@ -172,20 +296,81 @@ function maintainWildPopulation() {
 
   if (changed) {
     broadcast({ type: 'wild:sync', wildSpawns: Array.from(wildSpawns.values()) });
+    scheduleWorldSave();
+  }
+}
+
+function updateWildPositions() {
+  const positions: WildWorldPosition[] = [];
+  const dt = 0.1;
+  const time = Date.now() / 1000;
+  for (const [id, wild] of wildSpawns) {
+    const motion = wildMotion.get(id);
+    if (!motion || wild.inBattleWith) {
+      positions.push({ id, x: wild.x, y: wild.y, z: wild.z, yaw: wild.yaw });
+      continue;
+    }
+
+    motion.wanderTimer -= dt;
+    if (motion.wanderTimer <= 0) {
+      motion.wanderTimer = 2.5 + Math.random() * 3.5;
+      const angle = Math.random() * Math.PI * 2;
+      const distance = 1.5 + Math.random() * 3.5;
+      motion.targetX = motion.originX + Math.cos(angle) * distance;
+      motion.targetZ = motion.originZ + Math.sin(angle) * distance;
+    }
+
+    const dx = motion.targetX - wild.x;
+    const dz = motion.targetZ - wild.z;
+    const distance = Math.hypot(dx, dz);
+    if (distance > 0.2) {
+      const step = Math.min(distance, dt * 1.45);
+      wild.x += (dx / distance) * step;
+      wild.z += (dz / distance) * step;
+      wild.yaw = Math.atan2(-dx, -dz);
+    }
+    const groundY = getTerrainHeight(Math.floor(wild.x), Math.floor(wild.z), worldSeed) + 1;
+    wild.y = groundY + (SPECIES_ASSETS[wild.speciesSlug]?.airborne
+      ? 1.4 + Math.sin(time * 0.9 + motion.flightPhase) * 0.35
+      : 0);
+    positions.push({ id, x: wild.x, y: wild.y, z: wild.z, yaw: wild.yaw });
+  }
+  if (positions.length > 0) {
+    broadcast({ type: 'wild:positions', positions });
   }
 }
 
 async function startServer() {
+  const loadedWorld = await loadOrCreateWorld(worldSavePath);
+  if (loadedWorld.created) {
+    loadedWorld.world.chatHistory = [...chatHistory];
+  }
+  applyWorldSave(loadedWorld.world);
   ensureInitialWildSpawns();
-  setInterval(maintainWildPopulation, 5000);
-  setInterval(() => {
-    if (!worldEnvironment.autoCycle) return;
-    const step = advanceEnvironmentState(worldEnvironment, 1);
-    worldEnvironment = step.next;
-    if (step.dayWrapped || step.seasonChanged) {
-      broadcast({ type: 'world:environmentUpdated', environment: worldEnvironment });
-    }
-  }, 1000);
+  await queueWorldSave();
+  console.log(
+    `${loadedWorld.created ? 'Generated new' : 'Loaded existing'} world ` +
+    `(seed ${worldSeed}) at ${worldSavePath}.`,
+  );
+
+  const intervals = [
+    setInterval(maintainWildPopulation, 5000),
+    setInterval(updateWildPositions, 100),
+    setInterval(() => {
+      void queueWorldSave().catch((error: unknown) => {
+        console.error(`Failed to save world at ${worldSavePath}:`, error);
+      });
+    }, 30_000),
+    setInterval(() => {
+      if (!worldEnvironment.autoCycle) return;
+      const step = advanceEnvironmentState(worldEnvironment, 1);
+      worldEnvironment = step.next;
+      if (step.dayWrapped || step.seasonChanged) {
+        broadcast({ type: 'world:environmentUpdated', environment: worldEnvironment });
+        scheduleWorldSave();
+      }
+    }, 1000),
+  ];
 
   const app = express();
   app.use(express.json());
@@ -255,13 +440,15 @@ async function startServer() {
             activeSpecies: msg.activeSpecies || 'bulbasaur',
             activeShiny: Boolean(msg.activeShiny),
             inBattle: false,
+            companion: msg.companion,
           };
           session.player = player;
 
           send(session, {
             type: 'world:init',
             playerId,
-            seed: WORLD_SEED,
+            protocolVersion: 2,
+            seed: worldSeed,
             players: Array.from(clients.values())
               .map((c) => c.player)
               .filter((p): p is RemotePlayerState => Boolean(p)),
@@ -283,6 +470,7 @@ async function startServer() {
           };
           chatHistory.push(sysMsg);
           if (chatHistory.length > 40) chatHistory.shift();
+          scheduleWorldSave();
           broadcast({ type: 'chat:message', message: sysMsg });
           break;
         }
@@ -296,6 +484,7 @@ async function startServer() {
           session.player.activeSpecies = msg.activeSpecies;
           session.player.activeShiny = msg.activeShiny;
           session.player.inBattle = msg.inBattle;
+          session.player.companion = msg.companion;
           broadcast({ type: 'player:updated', player: session.player }, playerId);
           break;
         }
@@ -307,6 +496,7 @@ async function startServer() {
           if (by <= 1 || by >= 47) return;
           const k = blockKey(bx, by, bz);
           blockOverrides.set(k, { x: bx, y: by, z: bz, block: msg.block });
+          scheduleWorldSave();
           broadcast({ type: 'world:blockUpdated', x: bx, y: by, z: bz, block: msg.block }, playerId);
           break;
         }
@@ -320,6 +510,7 @@ async function startServer() {
             weather: msg.environment.weather,
             autoCycle: Boolean(msg.environment.autoCycle),
           };
+          scheduleWorldSave();
           broadcast({ type: 'world:environmentUpdated', environment: worldEnvironment }, playerId);
           break;
         }
@@ -337,6 +528,8 @@ async function startServer() {
           if (!w) return;
           if (msg.capturedOrDefeated) {
             wildSpawns.delete(w.id);
+            wildMotion.delete(w.id);
+            scheduleWorldSave();
             broadcast({ type: 'wild:removed', wildId: w.id });
             setTimeout(maintainWildPopulation, 2500);
           } else {
@@ -359,6 +552,7 @@ async function startServer() {
           };
           chatHistory.push(chatMsg);
           if (chatHistory.length > 40) chatHistory.shift();
+          scheduleWorldSave();
           broadcast({ type: 'chat:message', message: chatMsg });
           break;
         }
@@ -433,6 +627,7 @@ async function startServer() {
     });
   });
 
+  registerShutdownHandlers(server, wss, intervals);
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`CobbleCraft server running at http://0.0.0.0:${PORT}`);
   });

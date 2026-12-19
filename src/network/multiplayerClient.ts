@@ -41,16 +41,18 @@ export class MultiplayerClient {
     };
 
     ws.onmessage = (ev) => {
+      let msg: ServerToClientMessage;
       try {
-        const msg = JSON.parse(String(ev.data)) as ServerToClientMessage;
-        if (msg.type === 'world:init') {
-          this.playerId = msg.playerId;
-        }
-        for (const cb of this.listeners) {
-          cb(msg);
-        }
+        msg = JSON.parse(String(ev.data)) as ServerToClientMessage;
       } catch {
-        // ignore malformed packets
+        return;
+      }
+
+      if (msg.type === 'world:init') {
+        this.playerId = msg.playerId;
+      }
+      for (const cb of this.listeners) {
+        cb(msg);
       }
     };
 
